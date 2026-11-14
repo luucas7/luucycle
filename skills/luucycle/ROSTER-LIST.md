@@ -4,7 +4,7 @@ Read-only view of the current roster. Show every Agent ID and its role assignmen
 
 ## Steps
 
-1. **Resolve the roster.** Resolve `<skill-root>` as the directory containing this file and `<repo-root>` as the current repository root. Run `python3 "<skill-root>/scripts/roster.py" list --json "<repo-root>"` and use its `agents` array. When roster files are missing, report the script errors and recommend `/luucycle roster add`.
+1. **Resolve the roster.** Resolve `<skill-root>` as the directory containing this file and `<roster-dir>` through [the storage contract](ROSTER-FORMAT.md#storage-scope). Run `python3 "<skill-root>/scripts/roster.py" list --json` and use its `agents` array. When roster files are missing, report the script errors and recommend `/luucycle roster add`.
 
 2. **Present the agents.** Show one row per Agent ID, ordered by Agent ID:
 

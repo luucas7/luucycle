@@ -1,6 +1,8 @@
 # luucycle init
 
-Branch of luucycle for **bootstrapping the skill library** in a fresh environment. Run it only for `/luucycle init`; otherwise [HELP.md](HELP.md) may recommend it.
+Branch of luucycle for **bootstrapping the personal environment** from any directory, including `~`, without a Git repository. Run it only for `/luucycle init`; otherwise [HELP.md](HELP.md) may recommend it.
+
+Resolve `<skill-root>` as this file's directory and `<roster-dir>` through [the storage contract](ROSTER-FORMAT.md#storage-scope). Project setup is a separate explicit `/luucycle init project` invocation.
 
 ## Steps
 
@@ -17,25 +19,19 @@ Branch of luucycle for **bootstrapping the skill library** in a fresh environmen
 | --- | --- | --- |
 | `npx skills` (prereq) | `npx skills ...` | The skills installer itself (no setup needed - npx fetches it) |
 | Orca (REQUIRED - step 1) | Orca IDE, or the resolved executable's `serve` command for headless use | The coordination runtime; luucycle cannot dispatch without it |
-| `mattpocock/skills` | `npx skills@latest add mattpocock/skills` (interactive: take the engineering + productivity sets, make sure `setup-matt-pocock-skills` is one of them) | spec/tickets/implement/tdd/code-review/grilling/triage/research and the rest of the engineering flow |
+| `mattpocock/skills` | `npx skills@latest add mattpocock/skills --global` (interactive: take the engineering + productivity sets, make sure `setup-matt-pocock-skills` is one of them) | spec/tickets/implement/tdd/code-review/grilling/triage/research and the rest of the engineering flow |
 | `pbakaus/impeccable` | `npx impeccable install` | The UI Gatekeeper (`IMPLEMENT.md` Gatekeeper step) |
 | `stablyai/orca` | `npx skills add https://github.com/stablyai/orca --skill orchestration --global` | Mandatory worker orchestration (dispatches, `worker_done`) |
 | `stablyai/orca` | `npx skills add https://github.com/stablyai/orca --skill orca-cli --global` | Worktrees, terminals, full handoffs |
 
    Headless hosts may use `<resolved executable> skills install --skill orchestration` instead of `npx skills add`; confirm the exact command from the version-matched guide first.
 
-3. **Confirm and install.** Present the missing entries, verified install commands, evidence, and scopes. Wait for approval, then run only the approved commands and preserve the user's scope choices.
+3. **Confirm and install.** Inspect user-level installations, then present only the missing entries, verified install commands, evidence, and scopes. Propose user-level installation; verify each installer's global option rather than assuming it. A project-only copy does not satisfy personal installation. Wait for approval, then run only the approved commands and preserve the user's scope choices.
 
-4. **Inspect, then hand off user-invoked setup.** Before recommending either setup command, read its installed skill and inspect the current project's existing artifacts read-only.
-   - For Impeccable, inspect at minimum the resolved `PRODUCT.md`, `DESIGN.md`, and `.impeccable/`. Apply the installed Impeccable skill's own validity and conditionality rules; absence of an artifact that the skill makes optional is not by itself an incomplete setup.
-   - For Matt Pocock, derive the complete expected artifact set, content checks, and conditional artifacts from the installed `setup-matt-pocock-skills` skill on every run. Do not substitute a Luucycle-invented checklist.
+4. **Verify personal dependencies.** Run `python3 -B "<skill-root>/scripts/doctor.py" --scope complete --json` without a repository argument. Verify every approved dependency's user-level installation and report any missing entry. Retry an approved failed install command at most once; if verification still fails, stop with the evidence. Roster failures are expected until step 5. No project setup command is run here.
 
-   Treat each setup independently. When its artifacts are already present and valid, report it briefly as already satisfied, do not recommend its init command, and continue. Only when its artifacts are absent or incomplete, present the exact next command (`/impeccable init` or `/setup-matt-pocock-skills`) and wait for its result instead of simulating the invocation. Handle at most one pending command at a time; on resume, repeat the read-only inspection before deciding whether that setup is satisfied. This gate never overwrites, regenerates, updates, or repairs an existing artifact. A setup the user defers leaves only its readiness scope degraded.
+5. **Reuse or bootstrap the personal roster.** Run `python3 -B "<skill-root>/scripts/roster.py" check --json`. Reuse a valid roster unchanged. When the personal directory is absent, run the bare `roster add` branch ([ROSTER-ADD.md](ROSTER-ADD.md)) once to inventory every installed worker CLI and propose the initial previews. With partial, malformed, or empty existing files, report their exact state and the scoped add/edit repair instead of overwriting or copying a project roster. An empty roster is blocking (RULES rule 10).
 
-5. **Verify runtime, skills, and project setup.** Run `python3 "<skill-root>/scripts/doctor.py" "<repo-root>" --scope core --json`, then run Task scope with the setup skills the user approved. Retry an approved failed install command at most once; if verification still fails, stop with the evidence. Roster failures are expected until step 6.
+6. **Run the final personal audit.** Repeat Doctor Complete without a repository argument. Report personal dependencies, workers and unresolved gaps. Project readiness is unassessed here. Recommend `/luucycle init project` from a target repository when the user wants project setup; personal init does not wait for that separate invocation.
 
-6. **Bootstrap the roster.** Run the bare `roster add` branch ([ROSTER-ADD.md](ROSTER-ADD.md)) once so it inventories every installed worker CLI and proposes models for each one (it creates `.agents/luucycle/` at the repo root if absent). Let the user exclude detected CLIs or models at confirmation; do not preselect only the current/default CLI. An empty roster is blocking (RULES rule 10) - never finish init with zero `Enabled: true` agents and no `roster add` run.
-
-7. **Run the final audit.** Run `python3 "<skill-root>/scripts/doctor.py" "<repo-root>" --scope complete --json` after roster bootstrap and report the three readiness scopes from `DOCTOR.md`.
-
-**Completion criterion:** the resolved Orca runtime and version-matched orchestration guide are available, every approved install command and result is verified, at least one worker is enabled, CLI-verified, and role-mapped, and Doctor reports the state of implementation, feature alignment, and UI readiness without hiding deferred gaps.
+**Completion criterion:** the resolved Orca runtime and version-matched orchestration guide are available, every approved user-level install is verified, at least one personal worker is enabled, CLI-verified and role-mapped, and remaining personal gaps are explicit. Project artifacts are outside this branch's scope.

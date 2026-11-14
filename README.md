@@ -11,10 +11,12 @@ luucycle is an orchestrator agent skill: it splits your request into tasks, rout
 ## Install
 
 ```bash
-npx skills add luucas7/luucycle
+npx skills add luucas7/luucycle -g
 ```
 
-Then run `/luucycle init`. It guides installation of the required skills, project setup, and roster bootstrap with your approval. **A running Orca runtime is required** for worker orchestration. Feature alignment and tracker-backed work also need a configured issue tracker.
+Run `/luucycle init` from any directory, including `~`, to prepare personal skills and the shared roster with your approval. Then run `/luucycle init project` inside each repository that needs product, design, or tracker setup. **A running Orca runtime is required** for worker orchestration. Feature alignment and tracker-backed work also need a configured issue tracker.
+
+The personal roster and role defaults live in `~/.agents/luucycle/` and are reused across projects. Project instructions and approvals still govern each run. Existing repository-local rosters are preserved but no longer selected automatically; imports need an explicit request and reviewed previews. Retrospectives stay with the run; only approved lessons reusable across projects enter the personal warnings file.
 
 ## Commands
 
@@ -22,7 +24,8 @@ Then run `/luucycle init`. It guides installation of the required skills, projec
 | --- | --- |
 | `/luucycle` | Show commands and recommend initialization |
 | `/luucycle help` | Answer questions about luucycle itself (`ask-lucas` remains an alias) |
-| `/luucycle init` | Set up skills and the worker roster |
+| `/luucycle init` | Set up personal skills and the shared worker roster |
+| `/luucycle init project` | Prepare the current project's product, design, and tracker context |
 | `/luucycle doctor` | Check readiness without changing state or calling models |
 | `/luucycle cook` | Align an app or product topic, then choose no change, bounded implementation, or spec and tickets |
 | `/luucycle implement <ref\|request>` | Plan implementation, wait for approval, then dispatch workers |

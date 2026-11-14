@@ -4,7 +4,7 @@ Branch of luucycle for **aligning application and product work**. Invoking `/luu
 
 ## Steps
 
-1. **Verify alignment readiness.** Run the scoped audit in `DOCTOR.md` and require **Feature alignment** to be `READY`. Stop on `BLOCKED` or `UNKNOWN`; get explicit acceptance before continuing from `DEGRADED`. Report implementation readiness separately so the user knows whether the later handoff is ready, but do not block alignment on an Orca or roster gap.
+1. **Verify alignment readiness.** Resolve the current repository with `git rev-parse --show-toplevel`; outside a repository, ask for the target project and stop. Run the scoped audit in `DOCTOR.md` and require **Feature alignment** to be `READY`. Stop on `BLOCKED` or `UNKNOWN`; get explicit acceptance before continuing from `DEGRADED`. Report implementation readiness separately so the user knows whether the later handoff is ready, but do not block alignment on an Orca or roster gap.
 
 2. **Start alignment.** Load and run the installed `grill-with-docs` skill immediately in this conversation, using the application or product topic already present in the conversation. `/luucycle cook` is the authorization to start this interactive alignment; do not ask the user to invoke `/grill-with-docs` separately. If no topic is available, let `grill-with-docs` elicit it.
 

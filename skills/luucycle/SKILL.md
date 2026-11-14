@@ -21,7 +21,8 @@ For every routed invocation, read [RULES.md](RULES.md) first, then read and exec
 | `/luucycle implement <ref\|request>` | Decompose, route, confirm, and dispatch implementation | [IMPLEMENT.md](IMPLEMENT.md) |
 | `/luucycle implement` without an argument | Ask for the missing reference or request | — |
 | `/luucycle cook` | Start app or product alignment with `grill-with-docs`, then choose the delivery path | [COOK.md](COOK.md) |
-| `/luucycle init` | Install the skill library and bootstrap the roster | [INIT.md](INIT.md) |
+| `/luucycle init` | Set up personal skills and the shared roster, from any directory | [INIT.md](INIT.md) |
+| `/luucycle init project` | Prepare product, design, and tracker context in the current repository | [INIT-PROJECT.md](INIT-PROJECT.md) |
 | `/luucycle roster list` | Show agents, models, enabled state, and roles | [ROSTER-LIST.md](ROSTER-LIST.md) |
 | `/luucycle roster add [cli]` | Discover installed worker CLIs, or inspect one named CLI, then add models to the roster | [ROSTER-ADD.md](ROSTER-ADD.md) |
 | `/luucycle roster edit [agent\|cli]` | Reassess existing agents, evidence, costs, quotas, and role fits; approve the exact plan before writing | [ROSTER-EDIT.md](ROSTER-EDIT.md) |

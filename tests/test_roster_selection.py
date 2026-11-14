@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -29,7 +30,8 @@ class RosterSelectionTests(unittest.TestCase):
         before = {path.name: path.read_bytes() for path in self.directory.iterdir()}
         process = subprocess.run(
             [sys.executable, "-B", str(SKILL / "scripts/roster.py"), "select", role,
-             str(self.root), "--json", *options],
+             "--json", *options],
+            env=dict(os.environ, HOME=str(self.root)),
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(process.stderr, "")

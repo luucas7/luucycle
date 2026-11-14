@@ -9,7 +9,7 @@ Present one compact table:
 
 Use `PASS`, `WARN`, `FAIL`, or `UNKNOWN`. Evidence names the observed file, binary, skill, role, or error; an unexecuted check is `UNKNOWN`.
 
-Then report these readiness scopes:
+Show the resolved personal `roster_dir` and project path (or no project). Without a project, mark Feature alignment and UI work `UNKNOWN` with `project not selected`; their checks were not run. Do not request project setup to complete a personal audit. With a project, report these readiness scopes:
 
 - **Implementation:** runtime, orchestration, skills, and roles required by the stated task; without a task, use the core path.
 - **Feature alignment:** `grill-with-docs`, `to-spec`, `to-tickets`, and a configured tracker.
@@ -20,8 +20,7 @@ Use the readiness states defined in `DOCTOR.md` and state which tasks remain run
 - runtime or skills → `/luucycle init`, or start Orca when installed but stopped;
 - missing roster or new CLI/model coverage → `/luucycle roster add`;
 - stale or incorrect existing entry → `/luucycle roster edit [agent|cli]` ([ROSTER-EDIT.md](ROSTER-EDIT.md)); malformed files still require a reported diagnosis rather than an automatic repair;
-- tracker → `/setup-matt-pocock-skills`;
-- impeccable context → `/impeccable init`.
+- project tracker or design context → `/luucycle init project`, whose branch chooses the necessary setup command.
 
 When every scope is ready, state that directly without proposing setup work.
 

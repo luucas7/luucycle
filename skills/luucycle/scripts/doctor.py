@@ -17,6 +17,8 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from roster import roster_home, roster_paths
+
 
 CHECK_KEYS = ("check", "status", "required", "summary", "evidence", "error", "warning")
 CHECK_STATUSES = {"PASS", "WARN", "FAIL", "UNKNOWN"}
@@ -369,17 +371,17 @@ def check_orca(env: dict[str, str]) -> tuple[list[dict[str, Any]], list[str] | N
     return checks, argv
 
 
-def skill_roots(repo_root: Path, env: dict[str, str]) -> list[Path]:
-    home = Path(env.get("HOME", str(Path.home()))).expanduser()
+def skill_roots(repo_root: Path | None, env: dict[str, str]) -> list[Path]:
+    home = roster_home(env)
     codex_home = Path(env.get("CODEX_HOME", str(home / ".codex"))).expanduser()
-    candidates = [
-        repo_root / "skills",
-        repo_root / ".codex" / "skills",
-        repo_root / ".agents" / "skills",
+    candidates = []
+    if repo_root is not None:
+        candidates.extend([repo_root / "skills", repo_root / ".codex" / "skills", repo_root / ".agents" / "skills"])
+    candidates.extend([
         codex_home / "skills",
         home / ".codex" / "skills",
         home / ".agents" / "skills",
-    ]
+    ])
     roots: list[Path] = []
     seen: set[str] = set()
     for candidate in candidates:
@@ -405,7 +407,7 @@ def parse_skill_name(skill_md: Path) -> str | None:
     return clean(match.group("name").strip().strip("\"'"))
 
 
-def discover_skills(repo_root: Path, env: dict[str, str]) -> tuple[dict[str, list[str]], list[str]]:
+def discover_skills(repo_root: Path | None, env: dict[str, str]) -> tuple[dict[str, list[str]], list[str]]:
     discovered: dict[str, list[str]] = {}
     searched: list[str] = []
     for root in skill_roots(repo_root, env):
@@ -468,7 +470,7 @@ def group_label(group: tuple[str, ...]) -> str:
 
 
 def check_skills(
-    repo_root: Path,
+    repo_root: Path | None,
     skill_root: Path,
     scope: str,
     required_skill: list[str],
@@ -631,8 +633,8 @@ def check_project_setup(
     return checks
 
 
-def parse_roster_entries(repo_root: Path) -> tuple[list[dict[str, str]], list[str]]:
-    roster_path = repo_root / ".agents" / "luucycle" / "ROSTER.md"
+def parse_roster_entries(env: dict[str, str]) -> tuple[list[dict[str, str]], list[str]]:
+    roster_path = roster_paths(roster_home(env)).roster
     if not roster_path.is_file():
         return [], [f"missing file: {roster_path}"]
     entries: list[dict[str, str]] = []
@@ -657,7 +659,7 @@ def parse_roster_entries(repo_root: Path) -> tuple[list[dict[str, str]], list[st
     return entries, errors
 
 
-def check_roster(repo_root: Path, skill_root: Path, env: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+def check_roster(skill_root: Path, env: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     script = skill_root / "scripts" / "check_roster.py"
     if not script.is_file():
         return None, make_check(
@@ -668,7 +670,7 @@ def check_roster(repo_root: Path, skill_root: Path, env: dict[str, str]) -> tupl
             evidence=[str(script)],
             error=[f"missing file: {script}"],
         )
-    command = [sys.executable or "python3", "-B", str(script), str(repo_root), "--json"]
+    command = [sys.executable or "python3", "-B", str(script), "--json"]
     result = run_bounded(command, env, timeout=8.0)
     evidence = [f"command={command_display(command)}"]
     if result["timed_out"]:
@@ -847,8 +849,8 @@ def check_cli_entry(entry: dict[str, str], env: dict[str, str]) -> dict[str, Any
     )
 
 
-def check_enabled_clis(repo_root: Path, roster_payload: dict[str, Any] | None, env: dict[str, str]) -> list[dict[str, Any]]:
-    entries, parse_errors = parse_roster_entries(repo_root)
+def check_enabled_clis(roster_payload: dict[str, Any] | None, env: dict[str, str]) -> list[dict[str, Any]]:
+    entries, parse_errors = parse_roster_entries(env)
     enabled_ids = {
         str(item.get("agent_id"))
         for item in (roster_payload or {}).get("agents", [])
@@ -954,14 +956,13 @@ def check_launch_entry(entry: dict[str, str], help_text: str, evidence: list[str
 
 
 def check_enabled_launches(
-    repo_root: Path,
     roster_payload: dict[str, Any] | None,
     cli_checks: list[dict[str, Any]],
     orca_argv: list[str] | None,
     env: dict[str, str],
 ) -> list[dict[str, Any]]:
     """Check launch identity independently from legacy roster readability."""
-    entries, parse_errors = parse_roster_entries(repo_root)
+    entries, parse_errors = parse_roster_entries(env)
     enabled_ids = {
         item.get("agent_id") for item in (roster_payload or {}).get("agents", [])
         if item.get("enabled") == "true" and item.get("roles")
@@ -1011,14 +1012,15 @@ def overall_status(checks: list[dict[str, Any]]) -> str:
 
 
 def run_diagnostic(
-    repo_root: Path,
+    repo_root: Path | None,
     scope: str,
     required_skill: list[str],
     env: dict[str, str] | None = None,
     selected_agent: list[str] | None = None,
 ) -> dict[str, Any]:
     env = dict(os.environ if env is None else env)
-    repo_root = repo_root.resolve()
+    repo_root = repo_root.resolve() if repo_root is not None else None
+    personal_roster = roster_paths(roster_home(env))
     skill_root = Path(__file__).resolve().parents[1]
     checks: list[dict[str, Any]] = []
 
@@ -1026,12 +1028,21 @@ def run_diagnostic(
     checks.extend(orca_checks)
     skill_checks, selected_skills = check_skills(repo_root, skill_root, scope, required_skill, env)
     checks.extend(skill_checks)
-    checks.extend(check_project_setup(repo_root, scope, selected_skills, env))
-    roster_payload, roster_check = check_roster(repo_root, skill_root, env)
+    if repo_root is not None:
+        checks.extend(check_project_setup(repo_root, scope, selected_skills, env))
+        legacy = repo_root / ".agents" / "luucycle"
+        if legacy.resolve() != personal_roster.base and legacy.is_dir():
+            checks.append(make_check(
+                "roster.legacy_project", "WARN", required=False,
+                summary="Legacy project roster is ignored and preserved",
+                evidence=[str(legacy)],
+                warning=["Use the personal roster; importing legacy entries requires an explicit request and reviewed previews."],
+            ))
+    roster_payload, roster_check = check_roster(skill_root, env)
     checks.append(roster_check)
-    cli_checks = check_enabled_clis(repo_root, roster_payload, env)
+    cli_checks = check_enabled_clis(roster_payload, env)
     checks.extend(cli_checks)
-    checks.extend(check_enabled_launches(repo_root, roster_payload, cli_checks, _orca_argv, env))
+    checks.extend(check_enabled_launches(roster_payload, cli_checks, _orca_argv, env))
     diversity_check = check_cli_diversity(roster_payload)
     if diversity_check is not None:
         checks.append(diversity_check)
@@ -1066,7 +1077,8 @@ def run_diagnostic(
     return {
         "status": status,
         "scope": scope,
-        "repo_root": str(repo_root),
+        "repo_root": str(repo_root) if repo_root is not None else None,
+        "roster_dir": str(personal_roster.base),
         "skill_root": str(skill_root),
         "required_skill": sorted(required_skill),
         "selected_agent": selected,
@@ -1185,7 +1197,7 @@ def self_test() -> None:
             ),
         )
 
-        write_roster(repo, "fake-worker", orca_agent="codex")
+        write_roster(root / "home", "fake-worker", orca_agent="codex")
         env = dict(os.environ)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["ORCA_CLI_COMMAND"] = str(fake_orca)
@@ -1213,12 +1225,12 @@ def self_test() -> None:
         assert option_from_template("none - documented") == (None, "none")
         assert option_from_template("none") == (None, "none_without_reason")
 
-        write_roster(repo, "fake-worker", second_cli="Fake Two", orca_agent="codex")
+        write_roster(root / "home", "fake-worker", second_cli="Fake Two", orca_agent="codex")
         two_cli = run_diagnostic(repo, "core", [], env)
         assert two_cli["status"] == "READY", json.dumps(two_cli, indent=2)
         assert any(record["check"] == "roster.cli_diversity" and record["status"] == "PASS" for record in two_cli["check"])
 
-        write_roster(repo, "fake-worker", model_flag="--absent {model}", orca_agent="codex")
+        write_roster(root / "home", "fake-worker", model_flag="--absent {model}", orca_agent="codex")
         bad_flag = run_diagnostic(repo, "core", [], env)
         assert bad_flag["status"] == "BLOCKED", json.dumps(bad_flag, indent=2)
         assert any("--absent" in message for record in bad_flag["check"] for message in record["error"])
@@ -1236,12 +1248,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.self_test:
         return args
-    if not args.repo_root:
-        parser.error("repo_root is required unless --self-test is used")
+    if not args.repo_root and args.scope == "task":
+        parser.error("repo_root is required for task scope")
     if not args.scope:
         parser.error("--scope is required unless --self-test is used")
     if not args.json:
         parser.error("--json is required for diagnostics")
+    try:
+        roster_home()
+    except ValueError as error:
+        parser.error(str(error))
     return args
 
 
@@ -1250,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         self_test()
         return 0
-    result = run_diagnostic(Path(args.repo_root), args.scope, args.required_skill, selected_agent=args.selected_agent)
+    result = run_diagnostic(Path(args.repo_root) if args.repo_root else None, args.scope, args.required_skill, selected_agent=args.selected_agent)
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     if result["status"] == "BLOCKED":
         return 1

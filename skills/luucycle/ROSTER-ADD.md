@@ -4,6 +4,8 @@ Branch of luucycle for **growing the roster**. Run it only for `/luucycle roster
 
 For reassessing recorded agents, recommend `/luucycle roster edit [agent|cli]` and use [ROSTER-EDIT.md](ROSTER-EDIT.md) instead of starting discovery for new entries.
 
+Resolve `<skill-root>` as this file's directory and `<roster-dir>` through [the storage contract](ROSTER-FORMAT.md#storage-scope) before discovery.
+
 ## Steps
 
 1. **Inventory worker CLIs.** When the invocation names a CLI, scope discovery to that command. Otherwise test every candidate with `command -v` and keep every installed result; start with `codex`, `cline`, `opencode`, `agy`, `claude`, `gemini`, `aider`, `cursor-agent`, `amp`, and `goose`, then add commands already recorded in the roster or named by the user. Deduplicate resolved binaries without collapsing distinct commands that point to the same product. Report the complete installed/missing matrix before model discovery. Never stop after the first installed CLI.
@@ -23,24 +25,24 @@ For reassessing recorded agents, recommend `/luucycle roster edit [agent|cli]` a
    When the roster files exist, run:
 
    ```bash
-   python3 "<skill-root>/scripts/roster.py" plan --json <proposal.json> "<repo-root>"
+   python3 "<skill-root>/scripts/roster.py" plan --json <proposal.json>
    ```
 
-   When `.agents/luucycle/` is missing, render the exact initial `ROSTER.md`, `ROLES.md`, and `WARNINGS.md` contents from [ROSTER-FORMAT.md](ROSTER-FORMAT.md) instead. No roster file is written in this step.
-   - **Completion criterion:** the exact contents of every file that would change are available for review, and the repository remains unchanged.
+   When `<roster-dir>/` is missing, render the exact initial `ROSTER.md`, `ROLES.md`, and `WARNINGS.md` contents from [ROSTER-FORMAT.md](ROSTER-FORMAT.md) instead. No roster file is written in this step.
+   - **Completion criterion:** the exact contents of every file that would change are available for review, and the roster remains unchanged.
 
-6. **Approve once, then write.** Present the exact file previews and changes. For an existing roster, also present the returned validation status and `base_hashes`. Wait for explicit approval of this exact write. If the user requests changes, rebuild and present the plan again; that revised plan replaces the previous approval target.
+6. **Approve once, then write.** Present the absolute personal target, its effect across projects, and the exact file previews and changes. For an existing roster, also present the returned validation status and `base_hashes`. Wait for explicit approval of this exact write. If the user requests changes, rebuild and present the plan again; that revised plan replaces the previous approval target.
 
    After approval of an existing-roster plan, save the full plan JSON and run:
 
    ```bash
-   python3 "<skill-root>/scripts/roster.py" apply --json <plan.json> "<repo-root>"
+   python3 "<skill-root>/scripts/roster.py" apply --json <plan.json>
    ```
 
-   Existing roster updates go through `plan` and `apply`; do not hand-edit existing roster files. For a missing roster, create the three approved previews exactly as shown, then immediately run `python3 "<skill-root>/scripts/roster.py" check --json "<repo-root>"` before continuing.
+   Existing roster updates go through `plan` and `apply`; do not hand-edit existing roster files. For a missing roster, create the three approved previews exactly as shown: first claim the personal directory with exclusive `mkdir` (stop if it already exists), then create each file exclusively. Stop and report any partial creation instead of reusing that directory. After all three files are created, immediately run `python3 "<skill-root>/scripts/roster.py" check --json` before continuing.
    - **Completion criterion:** the approved previews are written exactly once, or no write occurs because approval was not given or the hash guard rejected the plan.
 
-7. **Verify roster health.** Run `python3 "<skill-root>/scripts/roster.py" check --json "<repo-root>"`, then run the roster and enabled-CLI checks in `DOCTOR.md`. Fix only entries added in this approved pass; report unrelated existing failures without rewriting them.
+7. **Verify roster health.** Run `python3 "<skill-root>/scripts/roster.py" check --json`, then run the roster and enabled-CLI checks in `DOCTOR.md`. Fix only entries added in this approved pass; report unrelated existing failures without rewriting them.
    - **Completion criterion:** the added entries pass roster and enabled-CLI checks, or every unresolved field is reported without changing unrelated entries.
 
 **Completion criterion:** every approved roster entry and scored role change is present, every non-`none` Model/Bypass Flag appears in first-party help, no proposal was silently dropped, and Doctor confirms the new state or names the unresolved field.

@@ -74,7 +74,7 @@ class DoctorErrorTests(unittest.TestCase):
         result = {"returncode": 1, "stdout": stdout, "stderr": stderr, "error": "", "timed_out": False}
         skill_root = Path(__file__).resolve().parents[1] / "skills/luucycle"
         with patch.object(doctor, "run_bounded", return_value=result):
-            payload, check = doctor.check_roster(Path("/synthetic/repo"), skill_root, {})
+            payload, check = doctor.check_roster(skill_root, {})
         self.assertIsNone(payload)
         self.assertEqual(check["status"], "UNKNOWN")
         self.assertIn(stdout, check["error"])

@@ -6,7 +6,7 @@ reads before displaying their output to the coordinator.
 
 ## Steps
 
-1. **Choose the phase path.** Select only the phases the request needs:
+1. **Choose the phase path.** Resolve `<repo-root>` as an absolute path with `git rev-parse --show-toplevel`; outside a repository, ask for the target project and stop. Resolve `<roster-dir>` through [the storage contract](ROSTER-FORMAT.md#storage-scope). Select only the phases the request needs:
    - **Audit** when the user requests a perimeter check, or when existing or partial work makes the requested scope uncertain.
    - **Execution** directly when the requested scope is already clear.
    - **Audit then Execution** when Audit is needed and may establish work to implement.
@@ -25,10 +25,10 @@ reads before displaying their output to the coordinator.
 
    - Break its work into tasks and route each one through [ROUTING.md](ROUTING.md). Record every routed skill and whether any Execution task touches UI.
    - Run Doctor's Task scope in [implicit mode](DOCTOR.md#output), repeating `--required-skill` for every routed skill. Continue on `READY`; continue on `DEGRADED` only when every gap is unrelated to the phase; stop on `BLOCKED` or `UNKNOWN` with the smallest repair command.
-   - Resolve `<repo-root>` as an absolute path with `git rev-parse --show-toplevel`. Read `<repo-root>/.agents/luucycle/ROLES.md`; for each task, choose the narrowest matching `When` criterion and record the role and any ambiguity rationale internally. Then run:
+   - Read `<roster-dir>/ROLES.md`; for each task, choose the narrowest matching `When` criterion and record the role and any ambiguity rationale internally. Then run:
 
      ```bash
-     python3 "<skill-root>/scripts/roster.py" select --json [--max-cost low|medium|high] [--avoid <agent-id>]... [--avoid-cli <cli>]... <role> "<repo-root>"
+     python3 "<skill-root>/scripts/roster.py" select --json [--max-cost low|medium|high] [--avoid <agent-id>]... [--avoid-cli <cli>]... <role>
      ```
 
      Add `--max-cost low|medium|high` only when the user gave a cost ceiling. Use `--avoid` and `--avoid-cli` only for explicit user exclusions, applied to both assignments; leave previous task assignments out of those flags. Follow RULES rule 15 and the ranking/exclusion contract in [ROSTER-FORMAT.md](ROSTER-FORMAT.md#script-contracts). If selection returns `FAIL`, stop with its errors and identify whether the blocker is missing eligibility, disabled agents, cost, or explicit exclusions; propose a repair matching that cause. Keep returned warnings for the confirmation.
@@ -55,7 +55,7 @@ reads before displaying their output to the coordinator.
 
    Wait for explicit approval of this exact phase plan before dispatch.
 
-   Before dispatch, read `<repo-root>/.agents/luucycle/WARNINGS.md` in the initial base checkout. Resolve each project path against the target worktree root from Orca's full worktree ID. Inject the task-specific role, roster contract, and warnings directly into the worker request.
+   Before dispatch, read `<roster-dir>/WARNINGS.md` and select only lessons applicable to this task's CLI/version/environment. Resolve each project path against the target worktree root from Orca's full worktree ID. Inject the task-specific role, selected roster contract, applicable warnings, and project constraints directly into the worker request. Workers use this snapshot; roster maintenance belongs to a separate approved roster command.
 
    **Validate the selected launch, not an ID prefix.** Repeat Doctor Task scope
    with `--selected-agent '<roster-agent-id>'` for the actual task primary and
@@ -142,8 +142,9 @@ For a small Focused task, one sentence on observed friction or no reusable lesso
 sufficient. Report only actual checks and review; invent neither a review nor a
 WARNINGS entry.
 
-Propose a targeted addition only when a CLI/agent lesson is well-supported and
-reusable. Show the target `<repo-root>/.agents/luucycle/WARNINGS.md` and the exact
+Keep project-specific lessons in the run receipt; persistence in a project document
+requires approval of its exact target and diff. Propose a targeted addition only when a CLI/agent lesson is well-supported and
+reusable across projects. Show the resolved personal target `<roster-dir>/WARNINGS.md` and the exact
 proposed text or diff, using [the WARNINGS entry format](ROSTER-FORMAT.md#warningsmd),
 and explicitly ask for approval. With no useful lesson, omit the proposal and
 approval question. Refusal or absent approval leaves files unchanged. Treat any
@@ -162,8 +163,13 @@ self-approve or select a persistent/session rule. If the native interface is
 unavailable or authorization is denied, leave the target unchanged and report
 `proposal approved but not saved`.
 
-After a successful write, reread the target and compare it with the exact approved
-diff. If the proposed text changes, obtain approval again before writing.
+Run the approved baseline comparison, write and readback as one operation holding the
+[shared writer lock](ROSTER-FORMAT.md#shared-writer-lock). If the target differs
+from the reviewed baseline, release the lock without writing, rebuild the diff
+and obtain approval again. After a successful write, reread the target and compare
+it with the exact approved diff while still holding the lock. If the proposed text
+changes, obtain approval again before writing. If the lock is busy or this guarded
+operation cannot be provided, leave the proposal unsaved and report that limitation.
 
 Keep warnings advisory under RULES and existing roster/role authority. Neither
 success nor approval justifies changing user configuration (including persistent

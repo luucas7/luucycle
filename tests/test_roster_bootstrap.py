@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -24,7 +25,7 @@ class RosterBootstrapTests(unittest.TestCase):
         rule = match.group(1)
         self.assertIn("For an existing roster, `roster add` and `roster edit`", rule)
         self.assertIn("`roster.py`'s hash guard", rule)
-        self.assertIn("Initial creation of missing `.agents/luucycle/`", rule)
+        self.assertIn("Initial creation of a missing personal roster", rule)
         self.assertIn("three exact approved previews", rule)
         self.assertEqual(rule.count("[ROSTER-ADD.md](ROSTER-ADD.md)"), 1)
         self.assertNotIn("check --json", rule)  # Procedure belongs to the branch.
@@ -34,7 +35,7 @@ class RosterBootstrapTests(unittest.TestCase):
         self.assertIn("([ROSTER-ADD.md](ROSTER-ADD.md))", init)
         branch = (SKILL / "ROSTER-ADD.md").read_text()
         for required in (
-            "When `.agents/luucycle/` is missing", "`ROSTER.md`, `ROLES.md`, and `WARNINGS.md`",
+            "When `<roster-dir>/` is missing", "`ROSTER.md`, `ROLES.md`, and `WARNINGS.md`",
             "No roster file is written in this step", "Wait for explicit approval of this exact write",
             "Existing roster updates go through `plan` and `apply`; do not hand-edit existing roster files",
             "For a missing roster, create the three approved previews exactly as shown",
@@ -54,8 +55,8 @@ class RosterBootstrapTests(unittest.TestCase):
             proposal = base / "proposal.json"
             proposal.write_text(json.dumps({"version": 1, "roster": [roster.agent_to_proposal(agent)]}))
             command = [sys.executable, "-B", str(SKILL / "scripts/roster.py")]
-            result = subprocess.run(command + ["plan", "--json", str(proposal), str(project)],
-                                    capture_output=True, text=True, check=False)
+            result = subprocess.run(command + ["plan", "--json", str(proposal)],
+                                    env=dict(os.environ, HOME=str(project)), capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stderr, "")
             failed = json.loads(result.stdout)
@@ -69,8 +70,8 @@ class RosterBootstrapTests(unittest.TestCase):
             directory.mkdir(parents=True)
             for name, preview in previews.items():
                 (directory / name).write_bytes(preview)
-            result = subprocess.run(command + ["check", "--json", str(project)],
-                                    capture_output=True, text=True, check=False)
+            result = subprocess.run(command + ["check", "--json"],
+                                    env=dict(os.environ, HOME=str(project)), capture_output=True, text=True, check=False)
             self.assertEqual(result.stderr, "")
             self.assertEqual((result.returncode, json.loads(result.stdout)["status"]), (0, "PASS"))
             self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, previews)

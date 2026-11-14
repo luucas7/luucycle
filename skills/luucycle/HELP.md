@@ -27,11 +27,12 @@ If a problem blocks the user's intended route, recommend its repair command firs
 | User wants to see the recorded agents, models, or role assignments | `/luucycle roster list` |
 | User asks how luucycle handles an existing spec, ticket, issue, or implementation request | Explain the rule and, when useful, show `/luucycle implement <ref|request>` |
 | User asks about application or product behavior, code, architecture, a bug, or a feature | `/luucycle cook` |
-| Fresh environment, new machine, or missing required skills | `/luucycle init` |
+| Fresh environment, new machine, or missing personal skills | `/luucycle init` (works from `~`) |
+| Current project needs product/design/tracker setup | `/luucycle init project` |
 | New CLI/model or an empty roster | `/luucycle roster add` |
 | Existing agent/CLI needs refreshed facts, cost/quota evidence, or comparative role fits | `/luucycle roster edit [agent\|cli]` ([existing-entry review](ROSTER-EDIT.md)) |
 | User is unsure which skill owns the work | Read [ROUTING.md](ROUTING.md), explain the match, then recommend the relevant luucycle command |
-| Failed implementation run | Inspect `.agents/luucycle/WARNINGS.md`, explain the likely recovery, and recommend retrying with `/luucycle implement <ref|request>` when appropriate |
+| Failed implementation run | Inspect applicable warnings in the [personal storage scope](ROSTER-FORMAT.md#storage-scope), explain the likely recovery, and recommend retrying with `/luucycle implement <ref|request>` when appropriate |
 
 If the request cannot be classified as luucycle-related or application/product-related, ask one concise question. Otherwise give the answer or recommendation directly.
 

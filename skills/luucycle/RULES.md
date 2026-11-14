@@ -22,7 +22,7 @@ Hard guardrails for every luucycle branch. User instructions and higher-priority
 
 10. **Empty roster is blocking.** With zero `Enabled: true` agents, stop the implementation run, signal the empty roster, and propose `/luucycle roster add`. Never dispatch, never improvise entries.
 
-11. **Roles file owns role → agent mapping.** `.agents/luucycle/ROSTER.md` (repo root) is the only authority on agent facts; `.agents/luucycle/ROLES.md` (repo root) is the only authority on which roles each agent serves. For an existing roster, `roster add` and `roster edit` plan both together and apply only the explicitly approved previews through `roster.py`'s hash guard. Initial creation of missing `.agents/luucycle/` instead uses the three exact approved previews under [ROSTER-ADD.md](ROSTER-ADD.md). An unchanged file needs no rewrite; the resulting pair must remain valid.
+11. **Roles file owns role → agent mapping.** `ROSTER.md` in the [personal storage scope](ROSTER-FORMAT.md#storage-scope) is the only authority on agent facts; `ROLES.md` in that same scope is the only authority on which roles each agent serves. For an existing roster, `roster add` and `roster edit` plan both together and apply only the explicitly approved previews through `roster.py`'s hash guard. Initial creation of a missing personal roster instead uses the three exact approved previews under [ROSTER-ADD.md](ROSTER-ADD.md). An unchanged file needs no rewrite; the resulting pair must remain valid.
 
 12. **Close only what was authorized.** Commit only when the user explicitly asks for a commit. Close only issues the user explicitly names or has already authorized for closure. Include the results in any authorized closing comment.
 

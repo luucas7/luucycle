@@ -37,7 +37,8 @@ ROLES_SEPARATOR = "| --- | --- | --- | --- | --- |"
 HEADING = re.compile(r"^### (?P<agent>.+)$")
 FIELD = re.compile(r"^- (?P<name>[A-Za-z ]+): (?P<value>.+)$")
 COST_ORDER = {"low": 0, "medium": 1, "high": 2}
-PLAN_VERSION = 1
+PROPOSAL_VERSION = 1
+PLAN_VERSION = 2
 WORKER_CLI_CANDIDATES = (
     "codex",
     "cline",
@@ -244,8 +245,20 @@ def resolve_template(value: str, fields: dict[str, str]) -> str | None:
     return value.replace("{model}", fields.get("Model", ""))
 
 
-def roster_paths(repo_root: Path) -> RosterPaths:
-    base = repo_root / ".agents" / "luucycle"
+def roster_home(env: dict[str, str] | None = None) -> Path:
+    environment = os.environ if env is None else env
+    configured_home = environment.get("HOME")
+    if configured_home is None:
+        home = Path.home()
+    else:
+        home = Path(configured_home)
+        if not configured_home or not home.is_absolute():
+            raise ValueError("HOME must be a non-empty absolute path for the personal roster")
+    return home.resolve()
+
+
+def roster_paths(user_home: Path) -> RosterPaths:
+    base = (user_home / ".agents" / "luucycle").resolve()
     return RosterPaths(
         base=base,
         roster=base / "ROSTER.md",
@@ -254,8 +267,8 @@ def roster_paths(repo_root: Path) -> RosterPaths:
     )
 
 
-def read_state(repo_root: Path) -> RosterState:
-    paths = roster_paths(repo_root)
+def read_state(user_home: Path) -> RosterState:
+    paths = roster_paths(user_home)
     missing = [path for path in (paths.roster, paths.roles, paths.warnings) if not path.is_file()]
     return RosterState(
         paths=paths,
@@ -455,8 +468,8 @@ def validate_texts(roster_text: str, roles_text: str, warnings_text: str) -> dic
     }
 
 
-def validate(repo_root: Path) -> dict[str, object]:
-    state = read_state(repo_root)
+def validate(user_home: Path) -> dict[str, object]:
+    state = read_state(user_home)
     if state.missing:
         return {
             "status": "FAIL",
@@ -594,9 +607,9 @@ def normalize_proposal(proposal: object) -> tuple[dict[str, object], list[AgentE
     unknown = sorted(set(proposal) - {"version", "roster", "roles"})
     if unknown:
         errors.append(f"proposal: unknown keys: {', '.join(unknown)}")
-    version = proposal.get("version", PLAN_VERSION)
-    if version != PLAN_VERSION:
-        errors.append(f"proposal.version: expected {PLAN_VERSION}")
+    version = proposal.get("version", PROPOSAL_VERSION)
+    if version != PROPOSAL_VERSION:
+        errors.append(f"proposal.version: expected {PROPOSAL_VERSION}")
 
     roster_items = proposal.get("roster", [])
     if roster_items is None:
@@ -620,7 +633,7 @@ def normalize_proposal(proposal: object) -> tuple[dict[str, object], list[AgentE
     if not entries and not role_updates:
         errors.append("proposal must include at least one roster entry or role update")
     normalized = {
-        "version": PLAN_VERSION,
+        "version": PROPOSAL_VERSION,
         "roster": [agent_to_proposal(entry) for entry in entries],
         "roles": role_updates,
     }
@@ -695,8 +708,8 @@ def build_planned_texts(
     return render_roster(updated_entries), render_roles(updated_rows), []
 
 
-def plan_roster(repo_root: Path, proposal_path: str) -> dict[str, object]:
-    state = read_state(repo_root)
+def plan_roster(user_home: Path, proposal_path: str) -> dict[str, object]:
+    state = read_state(user_home)
     if state.missing:
         return {
             "status": "FAIL",
@@ -724,7 +737,7 @@ def plan_roster(repo_root: Path, proposal_path: str) -> dict[str, object]:
     return {
         "status": validation["status"],
         "plan_version": PLAN_VERSION,
-        "repo_root": str(repo_root),
+        "roster_dir": str(state.paths.base.resolve()),
         "proposal": normalized,
         "base_hashes": {
             "ROSTER.md": sha256_text(state.roster_text),
@@ -788,8 +801,21 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def apply_plan(repo_root: Path, plan_path: str) -> dict[str, object]:
-    state = read_state(repo_root)
+def apply_plan(user_home: Path, plan_path: str) -> dict[str, object]:
+    lock = roster_paths(user_home).base / ".roster-write.lock"
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as error:
+        return {"status": "FAIL", "errors": [f"could not acquire roster write lock {lock}: {error}"], "warnings": []}
+    try:
+        os.close(descriptor)
+        return _apply_locked_plan(user_home, plan_path)
+    finally:
+        lock.unlink()
+
+
+def _apply_locked_plan(user_home: Path, plan_path: str) -> dict[str, object]:
+    state = read_state(user_home)
     if state.missing:
         return {
             "status": "FAIL",
@@ -803,6 +829,8 @@ def apply_plan(repo_root: Path, plan_path: str) -> dict[str, object]:
     plan, plan_errors = validate_plan_document(loaded_plan)
     if plan_errors or plan is None:
         return {"status": "FAIL", "errors": plan_errors, "warnings": []}
+    if plan.get("roster_dir") != str(state.paths.base.resolve()):
+        return {"status": "FAIL", "errors": ["plan target does not match the personal roster directory"], "warnings": []}
     current_hashes = {
         "ROSTER.md": sha256_text(state.roster_text),
         "ROLES.md": sha256_text(state.roles_text),
@@ -843,13 +871,13 @@ def apply_plan(repo_root: Path, plan_path: str) -> dict[str, object]:
 
 
 def select_agents(
-    repo_root: Path,
+    user_home: Path,
     role: str,
     max_cost: str,
     avoid: list[str] | None = None,
     avoid_cli: list[str] | None = None,
 ) -> dict[str, object]:
-    state = read_state(repo_root)
+    state = read_state(user_home)
     if state.missing:
         return {
             "status": "FAIL",
@@ -936,8 +964,8 @@ def select_agents(
     }
 
 
-def compact_list(repo_root: Path) -> dict[str, object]:
-    result = validate(repo_root)
+def compact_list(user_home: Path) -> dict[str, object]:
+    result = validate(user_home)
     return {
         "status": result["status"],
         "agents": result.get("agents", []),
@@ -1079,7 +1107,7 @@ def self_test() -> None:
         proposal_path = root / "proposal.json"
         plan_path = root / "plan.json"
         proposal = {
-            "version": PLAN_VERSION,
+            "version": PROPOSAL_VERSION,
             "roster": [
                 {
                     "agent_id": "codex:gpt-new",
@@ -1118,7 +1146,7 @@ def self_test() -> None:
         proposal_path.write_text(
             json_dumps(
                 {
-                    "version": PLAN_VERSION,
+                    "version": PROPOSAL_VERSION,
                     "roles": {"builder": ["codex:gpt-primary@0.9", "claude:gpt-fallback@0.7"]},
                 }
             )
@@ -1203,13 +1231,7 @@ def legacy_self_test() -> None:
 
 
 def add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("repo_root", nargs="?", default=".")
-    parser.add_argument("--repo-root", dest="repo_root_option")
     parser.add_argument("--json", action="store_true")
-
-
-def effective_repo_root(args: argparse.Namespace) -> Path:
-    return Path(args.repo_root_option or args.repo_root).resolve()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1245,33 +1267,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.command is None:
         parser.error("a subcommand is required")
 
-    repo_root = effective_repo_root(args)
+    try:
+        user_home = roster_home()
+    except ValueError as error:
+        parser.error(str(error))
     if args.command == "check":
-        result = validate(repo_root)
+        result = validate(user_home)
     elif args.command == "list":
-        result = compact_list(repo_root)
+        result = compact_list(user_home)
     elif args.command == "select":
-        result = select_agents(repo_root, args.role, args.max_cost, args.avoid, args.avoid_cli)
+        result = select_agents(user_home, args.role, args.max_cost, args.avoid, args.avoid_cli)
     elif args.command == "plan":
-        result = plan_roster(repo_root, args.proposal)
+        result = plan_roster(user_home, args.proposal)
     elif args.command == "apply":
-        result = apply_plan(repo_root, args.plan)
+        result = apply_plan(user_home, args.plan)
     else:
         parser.error(f"unknown subcommand: {args.command}")
+    result["roster_dir"] = str(roster_paths(user_home).base)
     emit(result, args.json)
     return exit_code(result)
 
 
 def legacy_check_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("repo_root", nargs="?", default=".")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
         legacy_self_test()
         return 0
-    result = validate(Path(args.repo_root).resolve())
+    try:
+        user_home = roster_home()
+    except ValueError as error:
+        parser.error(str(error))
+    result = validate(user_home)
+    result["roster_dir"] = str(roster_paths(user_home).base)
     emit(result, args.json)
     return exit_code(result)
 

@@ -1,12 +1,36 @@
 # luucycle roster format
 
-Read this file when creating or validating `.agents/luucycle/`. Agent IDs are stable references shared by the roster and roles files.
+Read this file before resolving, creating, reading, or updating the personal roster. Agent IDs are stable references shared by the roster and roles files.
 
 Use `/luucycle roster add` for new entries and `/luucycle roster edit [agent|cli]` ([ROSTER-EDIT.md](ROSTER-EDIT.md)) to reassess existing ones. Both reuse the proposal/plan/apply contract below; approval belongs to the branch, not to the writer script.
 
+## Storage scope
+
+`<roster-dir>` is the current user's `~/.agents/luucycle/`, resolved by
+`roster.py` from the user home independently of the working directory and skill
+installation. Every roster CLI result includes its absolute `roster_dir`; use
+that same target for previews and readback. `ROSTER.md`, `ROLES.md`, and
+`WARNINGS.md` live together there. Roster commands work outside a Git repository.
+An explicitly set `HOME` must be a non-empty absolute path; otherwise roster and
+Doctor commands reject it before reading files or running diagnostics. Only an
+absent `HOME` uses the platform's home-directory lookup.
+
+`ROSTER.md` records this user's CLI/model facts; `ROLES.md` records their shared
+role defaults. Project instructions, task constraints, budgets and approvals
+still apply within each project/run; shared eligibility grants no permission.
+Use the existing selection constraints for a project's explicit exclusions.
+Keep project documents, tracker setup, worktrees and run receipts in their own
+project scope. An execution host needs its own verified environment.
+
+Existing repository-local `.agents/luucycle/` files are legacy data: leave them
+unchanged and do not load, merge, copy, or fall back to them automatically. If the
+personal roster is absent, recommend `/luucycle roster add`. When the user asks
+to import old entries, inspect the named source only, reverify its facts, and
+present the normal global add/edit previews for approval; retain the source.
+
 ## ROSTER.md
 
-Create `.agents/luucycle/ROSTER.md` with this header:
+Create `<roster-dir>/ROSTER.md` with this header:
 
 ```md
 # luucycle Roster
@@ -49,7 +73,7 @@ diagnostics never infer or repair it.
 
 ## ROLES.md
 
-Create `.agents/luucycle/ROLES.md` with this exact table. Write every plausible assignment as `<agent-id>@<fit>`, separated by `<br>`. Fit is a decimal greater than `0` and at most `1`, with at most two decimal places; it ranks aptitude for that role and says nothing about permissions. The selector tries the highest fit first and preserves table order for ties.
+Create `<roster-dir>/ROLES.md` with this exact table. Write every plausible assignment as `<agent-id>@<fit>`, separated by `<br>`. Fit is a decimal greater than `0` and at most `1`, with at most two decimal places; it ranks aptitude for that role and says nothing about permissions. The selector tries the highest fit first and preserves table order for ties.
 
 ```md
 # luucycle Roles
@@ -70,11 +94,11 @@ Every enabled Agent ID appears in at least one role. Every role lists at least o
 `scripts/roster.py` owns mechanical validation, listing, selection, planning, and applying:
 
 ```bash
-python3 "<skill-root>/scripts/roster.py" check --json "<repo-root>"
-python3 "<skill-root>/scripts/roster.py" list --json "<repo-root>"
-python3 "<skill-root>/scripts/roster.py" select --json [--max-cost low|medium|high] [--avoid <agent-id>]... [--avoid-cli <cli>]... <role> "<repo-root>"
-python3 "<skill-root>/scripts/roster.py" plan --json <proposal.json> "<repo-root>"
-python3 "<skill-root>/scripts/roster.py" apply --json <plan.json> "<repo-root>"
+python3 "<skill-root>/scripts/roster.py" check --json
+python3 "<skill-root>/scripts/roster.py" list --json
+python3 "<skill-root>/scripts/roster.py" select --json [--max-cost low|medium|high] [--avoid <agent-id>]... [--avoid-cli <cli>]... <role>
+python3 "<skill-root>/scripts/roster.py" plan --json <proposal.json>
+python3 "<skill-root>/scripts/roster.py" apply --json <plan.json>
 ```
 
 `check` returns `status`, `agents`, `enabled_agents`, `roles`, `errors`, and `warnings` when files exist; missing files return `status`, `errors`, and `warnings`.
@@ -91,15 +115,34 @@ Each contract has `agent_id`, `orca_agent`, `cli`, `command`, `invocation`, `mod
 {"version":1,"roster":[{"agent_id":"<id>","cli":"<product>","orca_agent":"<exact Orca alias>","command":"<executable>","invocation":"<args>","model":"<model>","model_flag":"<template or none - reason>","bypass_flag":"<template or none - reason>","cost":"low|medium|high","enabled":"true|false","verified":"<YYYY-MM-DD; evidence>"}],"roles":{"builder":["<agent-id>@<fit>"]}}
 ```
 
-`plan` returns `status`, `plan_version`, `repo_root`, `proposal`, `base_hashes`, `expected_hashes`, `previews`, `changes`, `validation`, `errors`, and `warnings`. `apply` accepts that full plan, verifies the base hashes, writes only `ROSTER.md` and `ROLES.md`, and returns `status`, `written`, `expected_hashes`, `validation`, `errors`, and `warnings`.
+`plan` returns `status`, `plan_version` (2), `roster_dir`, `proposal`, `base_hashes`, `expected_hashes`, `previews`, `changes`, `validation`, `errors`, and `warnings`. `apply` accepts that full plan, verifies the exact target and base hashes under an exclusive writer lock, writes only `ROSTER.md` and `ROLES.md`, and returns `status`, `written`, `expected_hashes`, `validation`, `errors`, and `warnings`.
 
-Legacy rosters remain readable: an unscored role assignment behaves as fit `1.0`, and `Permission Profile` is ignored. The next approved roster render omits that legacy field; selection never uses it.
+Old repo-targeted CLI arguments and version-1 plans are rejected; regenerate the
+plan against the personal target. Proposal JSON stays at version 1.
+
+Legacy roster formats remain readable: an unscored role assignment behaves as fit `1.0`, and `Permission Profile` is ignored. The next approved roster render omits that legacy field; selection never uses it.
 
 `orca_agent` is optional in proposals too; omit it for a legacy entry instead of
 inventing a value. Plan/render/apply preserve an explicit alias. Selection
 contracts expose both `agent_id` and `orca_agent` (or `null`) without deriving one
 from the other. `select` ranks roster facts only: its `PASS` and `command_preview`
 are neither Orca launch proof nor permission to skip task preflight.
+
+### Shared writer lock
+
+Writers of existing personal files share `<roster-dir>/.roster-write.lock`.
+Acquire it with `os.open` using `O_CREAT | O_EXCL | O_WRONLY` and mode `0o600`
+before rereading the approved baseline. Keep the lock through comparison and
+writes, then release only the lock acquired by this operation in `finally`.
+`apply` implements this protocol for roster/role plans; an approved WARNINGS
+promotion must use it too, including its readback within the same operation.
+If that guarded operation cannot be provided, keep the promotion as a proposal.
+
+A busy lock rejects the write without changing files. Release an owned lock
+before requesting a revised approval. After a crashed writer, inspect the files
+and confirm no writer is active before an explicitly authorized lock removal and
+a newly reviewed plan. The lock coordinates these writers only; it does not make
+two file replacements crash-atomic or fence manual editors.
 
 ### Free per-agent launch preflight
 
@@ -149,15 +192,17 @@ by this local help/CLI diagnostic.
 
 ## WARNINGS.md
 
-Create `.agents/luucycle/WARNINGS.md` with:
+Create `<roster-dir>/WARNINGS.md` with:
 
 ```md
 # luucycle WARNINGS
 
-Observed CLI/agent lessons, scoped to their evidence and context.
+Reusable CLI/agent lessons across projects, scoped to their evidence and context.
 
 _None yet._
 ```
+
+Keep project-specific lessons in the run receipt or an explicitly approved project document. Promote only lessons reusable across projects, with no project secrets or unnecessary project details.
 
 Give each targeted entry a descriptive heading and separate these fields:
 

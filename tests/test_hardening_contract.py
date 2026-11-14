@@ -28,7 +28,7 @@ class HardeningContractTests(unittest.TestCase):
         )
         for required in (
             "only when a CLI/agent lesson is well-supported and reusable",
-            "<repo-root>/.agents/luucycle/WARNINGS.md",
+            "<roster-dir>/WARNINGS.md",
             "exact proposed text or diff",
             "explicitly ask for approval",
             "With no useful lesson, omit the proposal and approval question",

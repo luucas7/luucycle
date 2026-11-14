@@ -5,6 +5,7 @@ No CLI/model discovery, network, credentials, or real roster is accessed.
 """
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -46,8 +47,7 @@ class RosterEditMechanicsTests(unittest.TestCase):
             payload_path = self.root / f"{command}-input.json"
             payload_path.write_text(json.dumps(payload))
             args.append(str(payload_path))
-        args.append(str(self.root))
-        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        result = subprocess.run(args, env=dict(os.environ, HOME=str(self.root)), capture_output=True, text=True, check=False)
         self.assertEqual(result.stderr, "")
         return result.returncode, json.loads(result.stdout)
 

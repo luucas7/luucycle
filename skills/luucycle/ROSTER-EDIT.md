@@ -4,10 +4,10 @@ Reassess **existing Agent IDs only** for `/luucycle roster edit [agent|cli]`. Us
 
 ## Steps
 
-1. **Resolve the existing scope.** Resolve `<skill-root>` as this file's directory and `<repo-root>` as the current repository root. Read the recorded facts and role lists, then run:
+1. **Resolve the existing scope.** Resolve `<skill-root>` as this file's directory and `<roster-dir>` through [the storage contract](ROSTER-FORMAT.md#storage-scope). Read the recorded facts and role lists, then run:
 
    ```bash
-   python3 -B "<skill-root>/scripts/roster.py" list --json "<repo-root>"
+   python3 -B "<skill-root>/scripts/roster.py" list --json
    ```
 
    With no selector, reassess all recorded entries, including disabled entries. A selector matches an exact Agent ID, or the recorded CLI product or Command; a CLI match selects all its existing entries. Preserve the literal selector; if it is ambiguous between these meanings, show the candidate IDs and ask for the intended scope before research. With no matches, report that and recommend `roster list` or `roster add`, without creating entries. Missing roster files go to `roster add`; malformed existing files are reported without hand-repairing them.
@@ -26,18 +26,18 @@ Reassess **existing Agent IDs only** for `/luucycle roster edit [agent|cli]`. Us
 4. **Build the exact plan without writing the roster.** Encode complete replacement entries for changed selected IDs and complete replacement role lists for affected roles using the existing proposal JSON contract. Preserve all out-of-scope entries, their role references/fits, and unaffected roles. Preserve enabled state unless an explicit change is proposed and approved. Evidence and quota details belong in the review and the selected entry's scoped `Verified` source/date summary, not new schema fields or an automatic `WARNINGS.md` edit. If evidence supports no changes, report that and stop without apply.
 
    ```bash
-   python3 -B "<skill-root>/scripts/roster.py" plan --json <proposal.json> "<repo-root>"
+   python3 -B "<skill-root>/scripts/roster.py" plan --json <proposal.json>
    ```
 
    Review the full `previews`, `changes`, validation, warnings, `base_hashes`, and `expected_hashes`. Check the preview Agent ID set equals the baseline set: no addition, deletion, duplicate, or ID rename. The shared planner supports upserts, so this existing-only scope check is the branch's responsibility. Its canonical renderer may normalize legacy formatting; include every such difference in the review or stop if it exceeds the intended scope.
    - **Completion criterion:** a valid exact plan preserves existing identity and out-of-scope facts/fits, or errors are reported with no roster write.
 
-5. **Approve the exact write, then apply.** Present the evidence/unknowns, before/after facts and fits, exact file previews or complete diff, validation/warnings, and base/expected hashes. Ask for explicit approval of this exact plan before any roster write. Refusal or absent approval leaves roster files unchanged. Any requested revision requires a rebuild and approval again; any concurrent change rejected by the hash guard also requires a new plan and approval again. Approval is consent to this content, not native write permission; if permission is unavailable, stop with the plan unapplied.
+5. **Approve the exact write, then apply.** Present the absolute personal target and its effect across projects, evidence/unknowns, before/after facts and fits, exact file previews or complete diff, validation/warnings, and base/expected hashes. Ask for explicit approval of this exact plan before any roster write. Refusal or absent approval leaves roster files unchanged. Any requested revision requires a rebuild and approval again; any concurrent change rejected by the hash guard also requires a new plan and approval again. Approval is consent to this content, not native write permission; if permission is unavailable, stop with the plan unapplied.
 
    Only after approval, save that full plan JSON and run:
 
    ```bash
-   python3 -B "<skill-root>/scripts/roster.py" apply --json <plan.json> "<repo-root>"
+   python3 -B "<skill-root>/scripts/roster.py" apply --json <plan.json>
    ```
 
    Use the existing hash-guarded apply only; never hand-edit the roster or bypass a stale plan rejection.
@@ -46,7 +46,7 @@ Reassess **existing Agent IDs only** for `/luucycle roster edit [agent|cli]`. Us
 6. **Verify the result.** After successful apply, reread `ROSTER.md` and `ROLES.md`, compare their contents with the approved previews and `expected_hashes`, confirm stable IDs/out-of-scope facts/fits are unchanged, then run:
 
    ```bash
-   python3 -B "<skill-root>/scripts/roster.py" check --json "<repo-root>"
+   python3 -B "<skill-root>/scripts/roster.py" check --json
    ```
 
    Run the free roster and enabled-CLI checks in [DOCTOR.md](DOCTOR.md). Report unchanged disabled entries separately; do not enable them to make diagnostics pass. A further repair needs a fresh exact plan and approval. Finish with changed IDs, evidence dates, role changes, health results, and unresolved cost/quota/access facts; help-only checks do not prove an actual model launch.

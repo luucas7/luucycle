@@ -30,8 +30,8 @@ def launch_fixture(alias=None, help_text=WORKER_HELP):
         doctor.write_skill(repo / "skills/orchestration", "orchestration")
         worker = root / "worker"
         doctor.write_executable(worker, "#!" + sys.executable + "\nimport sys\nassert sys.argv[-1:] == ['--help']\nprint('Usage: worker exec --model MODEL --bypass')\n")
-        doctor.write_roster(repo, str(worker))
-        roster_path = repo / ".agents/luucycle/ROSTER.md"
+        doctor.write_roster(root / "home", str(worker))
+        roster_path = root / "home/.agents/luucycle/ROSTER.md"
         if alias is not None:
             roster_path.write_text(roster_path.read_text().replace("- Command:", f"- Orca Agent: `{alias}`\n- Command:"))
         log = root / "calls.log"
@@ -45,7 +45,7 @@ def launch_fixture(alias=None, help_text=WORKER_HELP):
             "elif args == ['skills', 'get', 'orca-cli', '--json']: print(json.dumps({'markdown': '# Orca CLI\\nStarting agents with orchestration worker-start'}))\n" +
             f"elif args == ['orchestration', 'worker-start', '--help']: print({help_text!r})\n" +
             "else: raise SystemExit('fixture refuses command: '+repr(args))\n")
-        env = dict(os.environ, ORCA_CLI_COMMAND=str(orca), HOME=str(root / "home"))
+        env = dict(os.environ, ORCA_CLI_COMMAND=str(orca), HOME=str(root / "home"), CODEX_HOME=str(root / "home/.codex"))
         yield repo, env, log
 
 
@@ -53,7 +53,7 @@ class OrcaLaunchTests(unittest.TestCase):
     def test_one_or_three_codex_workers_are_ready_without_roster_expansion(self):
         for count in (1, 3):
             with self.subTest(workers=count), launch_fixture("codex") as (repo, env, log):
-                path = repo / ".agents/luucycle/ROSTER.md"
+                path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
                 template = roster.parse_roster_document(path.read_text()).entries[0]
                 entries = [
                     roster.AgentEntry(f"codex:worker-{index}", dict(template.fields, CLI="Codex"))
@@ -82,7 +82,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_single_cli_inventory_does_not_hide_an_unavailable_selected_cli(self):
         with launch_fixture("codex") as (repo, env, _log):
-            path = repo / ".agents/luucycle/ROSTER.md"
+            path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
             entry = roster.parse_roster_document(path.read_text()).entries[0]
             Path(entry.fields["Command"]).unlink()
             result = doctor.run_diagnostic(repo, "task", [], env, selected_agent=[entry.agent_id])
@@ -94,7 +94,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_absent_roster_still_blocks_without_an_inventory_check(self):
         with launch_fixture("codex") as (repo, env, _log):
-            (repo / ".agents/luucycle/ROSTER.md").unlink()
+            (Path(env["HOME"]) / ".agents/luucycle/ROSTER.md").unlink()
             result = doctor.run_diagnostic(repo, "core", [], env)
             checks = {check["check"]: check for check in result["check"]}
             self.assertNotIn("roster.cli_diversity", checks)
@@ -147,7 +147,7 @@ class OrcaLaunchTests(unittest.TestCase):
             for agent_id in ("codex", "missing:model"):
                 with self.subTest(agent_id=agent_id):
                     self.assertEqual(doctor.run_diagnostic(repo, "task", [], env, selected_agent=[agent_id])["status"], "BLOCKED")
-            path = repo / ".agents/luucycle/ROSTER.md"
+            path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
             path.write_text(path.read_text().replace("- Enabled: `true`", "- Enabled: `false`"))
             self.assertEqual(doctor.run_diagnostic(repo, "task", [], env, selected_agent=["fake:gpt-test"])["status"], "BLOCKED")
 
@@ -164,7 +164,7 @@ class OrcaLaunchTests(unittest.TestCase):
     def test_real_reserved_roster_ids_are_rejected_without_duplicate_checks(self):
         for agent_id in ("enabled_available", "selected"):
             with self.subTest(agent_id=agent_id), launch_fixture("codex") as (repo, env, _log):
-                path = repo / ".agents/luucycle/ROSTER.md"
+                path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
                 healthy = roster.parse_roster_document(path.read_text()).entries[0]
                 path.write_text(roster.render_roster([healthy, roster.AgentEntry(agent_id, dict(healthy.fields))]))
                 roles = path.with_name("ROLES.md")
@@ -177,7 +177,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_launch_aggregate_does_not_combine_two_agents_partial_readiness(self):
         with launch_fixture() as (repo, env, _log):
-            path = repo / ".agents/luucycle/ROSTER.md"
+            path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
             legacy = roster.parse_roster_document(path.read_text()).entries[0]
             fields = dict(legacy.fields, **{"Orca Agent": "codex", "Command": str(repo / "nonexistent-worker")})
             path.write_text(roster.render_roster([legacy, roster.AgentEntry("codex:broken-cli", fields)]))
@@ -193,7 +193,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_model_flag_prefix_is_not_evidence_for_the_declared_option(self):
         with launch_fixture("codex") as (repo, env, _log):
-            entry = roster.parse_roster_document((repo / ".agents/luucycle/ROSTER.md").read_text()).entries[0]
+            entry = roster.parse_roster_document((Path(env["HOME"]) / ".agents/luucycle/ROSTER.md").read_text()).entries[0]
             doctor.write_executable(Path(entry.fields["Command"]), "#!" + sys.executable + "\nprint('Usage: worker --model-cache PATH --bypass')\n")
             result = doctor.run_diagnostic(repo, "task", [], env, selected_agent=[entry.agent_id])
             cli = next(check for check in result["check"] if check["check"] == "cli.fake:gpt-test")
@@ -202,7 +202,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_nonzero_worker_help_cannot_make_selected_agent_ready(self):
         with launch_fixture("codex") as (repo, env, _log):
-            entry = roster.parse_roster_document((repo / ".agents/luucycle/ROSTER.md").read_text()).entries[0]
+            entry = roster.parse_roster_document((Path(env["HOME"]) / ".agents/luucycle/ROSTER.md").read_text()).entries[0]
             doctor.write_executable(Path(entry.fields["Command"]), "#!" + sys.executable + "\nprint('error: usage --model MODEL --bypass')\nraise SystemExit(2)\n")
             result = doctor.run_diagnostic(repo, "task", [], env, selected_agent=[entry.agent_id])
             cli = next(check for check in result["check"] if check["check"] == "cli.fake:gpt-test")
@@ -227,7 +227,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_explicit_auto_default_does_not_forward_literal_auto_default(self):
         with launch_fixture("zcode") as (repo, env, _log):
-            path = repo / ".agents/luucycle/ROSTER.md"
+            path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
             path.write_text(path.read_text().replace("- Model: `gpt-test`", "- Model: `auto-default`"))
             result = doctor.run_diagnostic(repo, "task", [], env, selected_agent=["fake:gpt-test"])
             launch = next(check for check in result["check"] if check["check"] == "launch.fake:gpt-test")
@@ -245,7 +245,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_selected_unproven_agent_blocks_only_its_task_while_healthy_agent_remains_usable(self):
         with launch_fixture() as (repo, env, log):
-            path = repo / ".agents/luucycle/ROSTER.md"
+            path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
             legacy = roster.parse_roster_document(path.read_text()).entries[0]
             fields = dict(legacy.fields, **{"Orca Agent": "codex", "CLI": "Codex"})
             healthy = roster.AgentEntry("codex:healthy", fields)
@@ -268,7 +268,7 @@ class OrcaLaunchTests(unittest.TestCase):
 
     def test_documented_explicit_alias_and_model_are_preflight_ready_without_launch(self):
         with launch_fixture("antigravity") as (repo, env, log):
-            path = repo / ".agents/luucycle/ROSTER.md"
+            path = Path(env["HOME"]) / ".agents/luucycle/ROSTER.md"
             path.write_text(path.read_text().replace("fake:gpt-test", "agy:gemini-3.1-pro").replace("gpt-test", "gemini-3.1-pro"))
             roles_path = path.with_name("ROLES.md")
             roles_path.write_text(roles_path.read_text().replace("fake:gpt-test", "agy:gemini-3.1-pro"))
