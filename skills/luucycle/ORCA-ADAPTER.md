@@ -7,11 +7,10 @@ grants acceptance.
 
 ## Supported scope
 
-The certified specimen version is **Orca 1.4.229**. `scripts/orca_adapter.py`
-projects the closed `succeeded` / `completed` / `released` inventory. The
-separate `scripts/orca_inbox.py` reads exact native Deliveries and can inspect
-current Task/Dispatch authority for active states without treating those states
-as completion. Both retain exact IDs, source references, and full native controls.
+`scripts/orca_adapter.py` projects the closed `succeeded` / `completed` /
+`released` inventory for **Orca 1.4.229**. `scripts/orca_inbox.py` reads native
+Deliveries and current Task/Dispatch authority for **1.4.229 and 1.4.271**.
+Both readers retain exact IDs, source references, and full native controls.
 
 Other versions, unknown controls, remote hosts and unretrieved retry/creator
 lineage return STOP. The inventory adapter does not verify Delivery IDs.
@@ -21,13 +20,22 @@ Archive metadata is checked, but archive contents are not retrieved or certified
 
 `orca_inbox.collect_delivery(run_id, capture_root, executable=..., terminal=...,
 capture_authorized=True, consume_authorized=True)` targets one exact local Run.
-It invokes the version-matched guide and uses the native default
-`orchestration check --run <id> --json`, then reads Run, Task, worker and current
-Dispatch authority and closes the snapshot with matching reads. A default check
-creates or replays a durable native Delivery; this is an inbox mutation, and the
-caller must explicitly authorize it for that selected Run. The tool does not
-acknowledge, reply, send, release, retry an ambiguous check, or choose another
-Run. Empty checks are checkpoints without a Delivery ID.
+The reader checks the CLI version and uses the native default `orchestration
+check`. It requests `--full` on 1.4.271 to preserve the native Delivery ID and
+the `deliveryAcknowledged` control. Orca 1.4.271 marks the batch handled during
+that call. Authorize the check for the exact Run before collection. The reader
+retrieves Run, Task, worker and current Dispatch authority twice to detect
+changes. An empty check returns a checkpoint without a Delivery ID.
+
+For collection without file writes, pass `capture_root=None` and an empty
+`memory` dictionary. The reader retains the native streams and process receipts
+in that dictionary. The same Run-specific inbox authorization applies.
+
+If Orca 1.4.271 marks a batch handled before local validation can finish, use
+the exact `mutation.requestId` from the retained receipt as `recover_request`.
+The reader verifies that `orchestration request-show` returns a completed check
+for the requested Run and retains the raw request response. Recovery does not
+call `check` again.
 
 `--peek` remains a non-consuming diagnostic and does not return a Delivery ID.
 It cannot be used to project or acknowledge a Delivery. `--all` is history, not a
@@ -80,8 +88,8 @@ reference, truncation and timeout state before normalization.
 
 ## Live retrieval versus fixtures
 
-Live `collect` requires an existing authorized capture directory and explicit
-`--capture-authorized`. It retains native streams and a normalized artifact with
+Live inventory `collect` requires an existing authorized capture directory and
+explicit `--capture-authorized`. It retains native streams and a normalized artifact with
 references, byte lengths and SHA-256 digests, then calls the existing projector.
 Use the selected, version-matched Orca executable; verify the actual executable
 selection before invoking the collector. Never substitute the Linux screen reader.

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Read and project one exact Orca Run Delivery without acknowledging it.
+"""Read and project one exact Orca Run Delivery.
 
 The live path deliberately creates/replays the Run's native Delivery by using
 `orchestration check --run ID --json`. This is an inbox mutation: callers must
-explicitly authorize it for that Run. It never acknowledges, replies, sends, or
-retries an ambiguous check. Offline records are never considered authenticated.
+explicitly authorize it for that Run. The reader sends no separate ack or
+retry. Offline records are never considered authenticated.
 """
 from __future__ import annotations
 
@@ -35,28 +35,33 @@ def _need(condition: bool, issue: str) -> None:
         raise adapter.AdapterError(issue)
 
 
-def _check_delivery_receipt(doc: Any, run_id: str) -> dict[str, Any]:
+def _check_delivery_receipt(doc: Any, run_id: str, *, version: str = VERSION,
+                            allow_empty: bool = False) -> dict[str, Any]:
     _need(isinstance(doc, dict) and doc.get("ok") is True and isinstance(doc.get("result"), dict),
           "native check error or unsupported envelope")
     _need(not doc.get("error") and not doc.get("errors") and
           not doc["result"].get("error") and not doc["result"].get("errors"),
           "native check error")
-    # Orca 1.4.229 native check result controls. Unknown controls are retained
-    # by their raw-source digest and stop projection.
     _need(doc.keys() <= {"id", "ok", "result", "_meta"}, "unsupported native check envelope controls")
+    _need(isinstance(doc.get("_meta", {}).get("runtimeId"), str) and doc["_meta"]["runtimeId"],
+          "native runtime identity absent")
     _need(doc["_meta"].keys() <= {"runtimeId"}, "unsupported native check metadata")
     result = doc["result"]
-    _need(isinstance(result, dict) and result.keys() <= {
+    controls = {
         "runId", "deliveryId", "messages", "count", "acknowledged", "replayed",
-        "timedOut", "cancelled", "connectionLost", "mutation"}, "unsupported native check controls")
+        "timedOut", "cancelled", "connectionLost", "mutation"}
+    if version == "1.4.271":
+        controls.update(("deliveryAcknowledged", "next"))
+        _need("next" not in result or isinstance(result["next"], str), "unsupported native check next control")
+        _need(result.get("deliveryAcknowledged") is (True if result.get("count", 0) else None),
+              "unproven native delivery acknowledgment state")
+    _need(result.keys() <= controls, "unsupported native check controls")
     if "mutation" in result:
         mutation = result["mutation"]
         _need(isinstance(mutation, dict) and set(mutation) == {"requestId", "replayed"} and
               isinstance(mutation["requestId"], str) and type(mutation["replayed"]) is bool,
               "unsupported native check mutation receipt")
     _need(isinstance(doc.get("id"), str) and doc["id"], "native check receipt identity absent")
-    _need(isinstance(doc.get("_meta", {}).get("runtimeId"), str) and doc["_meta"]["runtimeId"],
-          "native runtime identity absent")
     _need(result["runId"] == run_id, "foreign Run delivery")
     _need(isinstance(result.get("messages"), list) and type(result.get("count")) is int and
           result["count"] == len(result["messages"]),
@@ -65,16 +70,35 @@ def _check_delivery_receipt(doc: Any, run_id: str) -> dict[str, Any]:
           result["connectionLost"] is False, "incomplete or interrupted delivery")
     _need(result["acknowledged"] is None, "check unexpectedly acknowledged a delivery")
     _need(type(result["replayed"]) is bool, "unproven delivery replay state")
+    if allow_empty and result["count"] == 0 and result["deliveryId"] is None:
+        return result
     _need(result["count"] > 0 and isinstance(result["deliveryId"], str) and result["deliveryId"],
           "empty check is a checkpoint; no native Delivery to project")
     return result
 
 
-def _check_message_shape(message: Any) -> None:
+def _recover_check(doc: dict[str, Any], request_id: str, run_id: str) -> dict[str, Any]:
+    request = doc["result"]
+    _need(set(doc) == {"id", "ok", "result", "_meta"} and
+          set(request) == {"requestId", "method", "state", "receipt", "createdAt", "updatedAt", "interpretation"} and
+          request["requestId"] == request_id and request["method"] == "orchestration.check" and
+          request["state"] == "completed", "unproven completed native check request")
+    # The request envelope is retained as its own raw source. Normalize the
+    # stored check result using the same checks as a synchronous response.
+    check_doc = {**doc, "result": request["receipt"]}
+    check = _check_delivery_receipt(check_doc, run_id, version="1.4.271")
+    _need(check.get("mutation") == {"requestId": request_id, "replayed": False},
+          "foreign stored check mutation receipt")
+    return check_doc
+
+
+def _check_message_shape(message: Any, *, version: str = VERSION) -> None:
     # Orca's public message projection is snake_case. Optional source fields
     # are preserved; additional fields require a reviewed version update.
     allowed = {"id", "run_id", "from_handle", "to_handle", "subject", "body", "type",
                "priority", "thread_id", "payload", "created_at", "delivered_at", "delivery_contract"}
+    if version == "1.4.271":
+        allowed.add("follow_up")
     _need(isinstance(message, dict) and message.keys() <= allowed, "unsupported native message controls")
     required = {"id", "run_id", "from_handle", "subject", "type"}
     _need(required <= message.keys(), "incomplete native message")
@@ -84,12 +108,18 @@ def _check_message_shape(message: Any) -> None:
     for key in ("to_handle", "body", "priority", "thread_id", "payload", "created_at", "delivered_at", "delivery_contract"):
         _need(key not in message or message[key] is None or isinstance(message[key], str),
               "unsupported native message value")
+    if "follow_up" in message:
+        follow_up = message["follow_up"]
+        _need(isinstance(follow_up, dict) and set(follow_up) == {"kind", "dispatchId", "active"} and
+              follow_up["kind"] == "send" and isinstance(follow_up["dispatchId"], str) and
+              _DISPATCH.fullmatch(follow_up["dispatchId"]) and follow_up["active"] is False,
+              "unsupported native message follow-up control")
 
 
-def _receipt(records: dict[str, bytes], name: str, kind: str) -> dict[str, Any]:
+def _receipt(records: dict[str, bytes], name: str, kind: str, version: str) -> dict[str, Any]:
     _need(name in records, f"missing authoritative receipt: {name}")
     doc = adapter._decode(records[name])
-    adapter._check_receipt(kind, doc)
+    adapter._check_receipt(kind, doc, version=version)
     return doc
 
 
@@ -111,15 +141,19 @@ def _check_closing(opening: dict[str, Any], closing: dict[str, Any]) -> None:
           opening.get("_meta") == closing.get("_meta"), "native authority changed during delivery collection")
 
 
-def _capture_owned(executable: Path, args: list[str], directory: Path, name: str,
-                   sources: dict[str, Any], *, terminal: str | None = None) -> bytes:
+def _capture_owned(executable: Path, args: list[str], directory: Path | None, name: str,
+                   sources: dict[str, Any], *, terminal: str | None = None,
+                   memory: dict[str, bytes] | None = None, version: str = VERSION) -> bytes:
     _need(len(sources) < 128, "native retrieval subprocess bound exceeded")
     argv = [str(executable), *args]
     if terminal and args[:2] == ["orchestration", "check"] and "--terminal" not in args:
         argv += ["--terminal", terminal]
+    if version == "1.4.271" and args[0] == "orchestration":
+        argv.append("--full")
     argv.append("--json") if args[-1:] != ["--version"] else None
     try:
-        raw, ref = adapter._capture(argv, directory, name)
+        raw, ref = (adapter._capture(argv, directory, name) if memory is None else
+                    adapter._capture(argv, directory, name, memory=memory))
         sources[name] = ref
         _need(sum(item.get("bytes", 0) for item in sources.values()) <= 64 * 1024 * 1024,
               "native retrieval aggregate byte bound exceeded")
@@ -128,32 +162,38 @@ def _capture_owned(executable: Path, args: list[str], directory: Path, name: str
         # _capture persists partial stdout, stderr and process status before it
         # raises. Keep digests/references available to the caller on STOP.
         for suffix in (".stdout", ".stderr", ".process.json"):
-            path = directory / f"{name}{suffix}"
-            if path.is_file():
+            filename = name + suffix
+            if memory is not None and filename in memory:
+                raw = memory[filename]
+                sources[filename] = {"ref": f"memory:{filename}", "bytes": len(raw),
+                                     "sha256": hashlib.sha256(raw).hexdigest()}
+            elif directory is not None and (path := directory / filename).is_file():
                 sources[name + suffix] = adapter._ref(path)
         raise
 
 
-def _normalize(version: str, run_id: str, records: dict[str, bytes]) -> dict[str, Any]:
-    _need(version == VERSION, "unsupported CLI version")
+def _normalize(version: str, run_id: str, records: dict[str, bytes], *,
+               recovered_check: dict[str, Any] | None = None) -> dict[str, Any]:
+    _need(version in adapter.DELIVERY_VERSIONS, "unsupported CLI version")
     _need(isinstance(run_id, str) and _RUN.fullmatch(run_id), "invalid exact Run ID")
-    _need(isinstance(records, dict) and "check" in records, "missing native check receipt")
+    _need(isinstance(records, dict) and ("check" in records or recovered_check is not None),
+          "missing native check receipt")
     allowed_names = {"check", "status", "run-show", "task-list", "explicit-workers", "final-status",
                      "final-run-show", "final-task-list", "final-explicit-workers"}
     allowed_names |= {f"worker-show-{i}" for i in range(64)} | {f"dispatch-show-{i}" for i in range(64)}
     allowed_names |= {f"final-worker-show-{i}" for i in range(64)} | {f"final-dispatch-show-{i}" for i in range(64)}
     _need(records.keys() <= allowed_names, "unsupported retrieval operation")
 
-    check_doc = adapter._decode(records["check"])
-    check = _check_delivery_receipt(check_doc, run_id)
-    opening_status = _receipt(records, "status", "status")
-    opening_run = _receipt(records, "run-show", "run-show")
-    task_doc = _receipt(records, "task-list", "task-list")
-    inventory = _receipt(records, "explicit-workers", "explicit-workers")
+    check_doc = recovered_check if recovered_check is not None else adapter._decode(records["check"])
+    check = _check_delivery_receipt(check_doc, run_id, version=version)
+    opening_status = _receipt(records, "status", "status", version)
+    opening_run = _receipt(records, "run-show", "run-show", version)
+    task_doc = _receipt(records, "task-list", "task-list", version)
+    inventory = _receipt(records, "explicit-workers", "explicit-workers", version)
     runtime = opening_status["result"]["runtime"]
     runtime_id = runtime.get("runtimeId")
     _need(opening_status["result"].get("target") == {"kind": "local"} and
-          runtime.get("appVersion") == VERSION and runtime.get("state") == "ready" and
+          runtime.get("appVersion") == version and runtime.get("state") == "ready" and
           runtime.get("reachable") is True and isinstance(runtime_id, str) and runtime_id,
           "local runtime unavailable or mismatched")
     _need(all(doc.get("_meta", {}).get("runtimeId") == runtime_id for doc in
@@ -185,7 +225,7 @@ def _normalize(version: str, run_id: str, records: dict[str, bytes]) -> dict[str
     by_dispatch = {row["dispatchId"]: row for row in rows}
     task_by_dispatch = {row["dispatchId"]: row["taskId"] for row in rows}
     for i, message in enumerate(messages):
-        _check_message_shape(message)
+        _check_message_shape(message, version=version)
         _need(message["id"] not in message_ids and message["run_id"] == run_id, "foreign or duplicate delivery message")
         message_ids.add(message["id"])
         payload: dict[str, Any] = {}
@@ -207,9 +247,11 @@ def _normalize(version: str, run_id: str, records: dict[str, bytes]) -> dict[str
             dispatch_id, task_id = candidates[0]["dispatchId"], candidates[0]["taskId"]
         _need(dispatch_id in by_dispatch and task_by_dispatch[dispatch_id] == task_id and task_id in tasks,
               "message has foreign or mismatched Task/Dispatch IDs")
+        _need("follow_up" not in message or message["follow_up"]["dispatchId"] == dispatch_id,
+              "message follow-up points to a different Dispatch")
         show_name, dispatch_name = f"worker-show-{i}", f"dispatch-show-{i}"
-        show_doc = _receipt(records, show_name, "worker-show")
-        dispatch_doc = _receipt(records, dispatch_name, "dispatch-show")
+        show_doc = _receipt(records, show_name, "worker-show", version)
+        dispatch_doc = _receipt(records, dispatch_name, "dispatch-show", version)
         show = show_doc["result"]
         native_dispatch = show["dispatch"]
         current = dispatch_doc["result"]["dispatch"]
@@ -227,6 +269,8 @@ def _normalize(version: str, run_id: str, records: dict[str, bytes]) -> dict[str
               adapter._decode(current["host_scope"].encode()) == native_dispatch["hostScope"] and
               row["resource"]["ownerDispatchId"] == dispatch_id,
               "foreign host/runtime or terminal resource owner")
+        _need(native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None,
+              "unretrieved follow-up Dispatch lineage")
         _need(message["from_handle"] in {current["assignee_handle"], f"dispatch:{dispatch_id}"},
               "message sender is not current Dispatch assignee")
         if "taskId" in payload:
@@ -267,14 +311,14 @@ def _normalize(version: str, run_id: str, records: dict[str, bytes]) -> dict[str
     opening_by_name = {"status": opening_status, "run-show": opening_run,
                        "task-list": task_doc, "explicit-workers": inventory}
     for name, kind in final_names.items():
-        closing = _receipt(records, name, kind)
+        closing = _receipt(records, name, kind, version)
         _need(closing.get("_meta", {}).get("runtimeId") == runtime_id, "foreign closing runtime receipt")
         _check_closing(opening_by_name[kind], closing)
     for i in range(len(messages)):
         for prefix, kind in (("worker-show", "worker-show"), ("dispatch-show", "dispatch-show")):
             opening_name, closing_name = f"{prefix}-{i}", f"final-{prefix}-{i}"
-            opening = _receipt(records, opening_name, kind)
-            closing = _receipt(records, closing_name, kind)
+            opening = _receipt(records, opening_name, kind, version)
+            closing = _receipt(records, closing_name, kind, version)
             _need(closing.get("_meta", {}).get("runtimeId") == runtime_id, "foreign closing authority")
             _check_closing(opening, closing)
 
@@ -354,14 +398,16 @@ def compact_delivery(result: dict[str, Any], source: str) -> tuple[dict[str, Any
     return compact.project(raw, source), raw
 
 
-def _validate_target(run_id: str, root: str, executable: str | None, terminal: str | None,
-                     *, capture_authorized: bool, consume_authorized: bool | None) -> tuple[Path, Path]:
+def _validate_target(run_id: str, root: str | None, executable: str | None, terminal: str | None,
+                     *, capture_authorized: bool, consume_authorized: bool | None,
+                     memory: dict[str, bytes] | None = None) -> tuple[Path, Path | None]:
     _need(isinstance(executable, str) and Path(executable).is_absolute(), "explicit absolute Orca executable required")
     selected = Path(executable)
     _need(selected.resolve() != Path("/usr/bin/orca") and selected.is_file() and os.access(selected, os.X_OK),
           "selected executable unavailable or screenreader forbidden")
     _need(_RUN.fullmatch(run_id) is not None, "invalid exact Run ID")
-    _need(capture_authorized is True, "capture storage permission required")
+    _need((root is not None and capture_authorized is True and memory is None) or
+          (root is None and isinstance(memory, dict) and not memory), "capture storage permission required")
     if consume_authorized is not None:
         _need(consume_authorized is True,
               "creating/replaying a native Delivery mutates the selected Run inbox; explicit collect authorization required")
@@ -370,18 +416,21 @@ def _validate_target(run_id: str, root: str, executable: str | None, terminal: s
     if terminal is not None:
         _need(isinstance(terminal, str) and re.fullmatch(r"term_[0-9a-f-]{36}", terminal),
               "invalid exact coordinator terminal")
-    root_path = Path(root).resolve(strict=True)
-    _need(root_path.is_dir(), "capture root must be an existing authorized directory")
+    root_path = Path(root).resolve(strict=True) if root is not None else None
+    _need(root_path is None or root_path.is_dir(), "capture root must be an existing authorized directory")
     return selected, root_path
 
 
-def collect_delivery(run_id: str, capture_root: str, *, executable: str | None = None,
+def collect_delivery(run_id: str, capture_root: str | None, *, executable: str | None = None,
                      terminal: str | None = None, capture_authorized: bool = False,
-                     consume_authorized: bool = False) -> dict[str, Any]:
+                     consume_authorized: bool = False,
+                     memory: dict[str, bytes] | None = None,
+                     recover_request: str | None = None) -> dict[str, Any]:
     """Capture one native Delivery from one explicitly authorized local Run.
 
-    `check --run` creates/replays the native Delivery and is therefore an inbox
-    mutation. The raw receipt is stored before parsing. Never ack or retry it.
+    `check --run` is the only inbox mutation. With `recover_request`, retrieve
+    the result of a completed check through the read-only native request log.
+    The raw response is retained before parsing in both cases.
     """
     result: dict[str, Any] = {"schema": SCHEMA, "status": "STOP", "source_verified": False,
                               "verification": "owned_local_retrieval_with_authorized_delivery_creation",
@@ -389,48 +438,64 @@ def collect_delivery(run_id: str, capture_root: str, *, executable: str | None =
     try:
         selected, root = _validate_target(run_id, capture_root, executable, terminal,
                                           capture_authorized=capture_authorized,
-                                          consume_authorized=consume_authorized)
-        directory = Path(tempfile.mkdtemp(prefix="orca-delivery-", dir=root))
-        result["capture_directory"] = str(directory)
+                                          consume_authorized=consume_authorized, memory=memory)
+        directory = Path(tempfile.mkdtemp(prefix="orca-delivery-", dir=root)) if root is not None else None
+        if directory is not None:
+            result["capture_directory"] = str(directory)
         receipts: dict[str, bytes] = {}
 
+        def capture(name: str, args: list[str], requested_version: str = VERSION) -> bytes:
+            return _capture_owned(selected, args, directory, name, result["sources"], terminal=terminal,
+                                  memory=memory, version=requested_version)
+
         def get(name: str, args: list[str]) -> dict[str, Any]:
-            raw = _capture_owned(selected, args, directory, name, result["sources"], terminal=terminal)
+            raw = capture(name, args, version)
             receipts[name] = raw
             doc = adapter._decode(raw)
             _need(isinstance(doc, dict) and doc.get("ok") is True and isinstance(doc.get("result"), dict),
                   "native read command failed or unsupported; inspect retained process/stderr receipt")
             return doc
 
-        # This single default check intentionally creates/replays one Delivery.
-        # It must not be retried after an ambiguous transport failure.
-        version_raw = _capture_owned(selected, ["--version"], directory, "version", result["sources"])
-        _need(version_raw.decode("utf-8").strip() == VERSION, "unsupported CLI version")
-        guide_raw = _capture_owned(selected, ["skills", "get", "orchestration", "--json"],
-                                    directory, "guide", result["sources"])
+        version = capture("version", ["--version"]).decode("utf-8").strip()
+        _need(version in adapter.DELIVERY_VERSIONS, "unsupported CLI version")
+        _need(recover_request is None or (version == "1.4.271" and
+              re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", recover_request)),
+              "unsupported exact check request recovery")
+        guide_raw = capture("guide", ["skills", "get", "orchestration"])
         _need(adapter._decode(guide_raw).get("name") == "orchestration", "version-matched orchestration guide unavailable")
-        get("check", ["orchestration", "check", "--run", run_id])
-        get("status", ["status"])
-        get("run-show", ["orchestration", "run-show", "--id", run_id])
-        get("task-list", ["orchestration", "task-list", "--run", run_id])
-        get("explicit-workers", ["orchestration", "worker-list", "--run", run_id, "--limit", "100"])
-        check_doc = adapter._decode(receipts["check"])
-        empty = check_doc.get("result", {})
-        if empty.get("count") == 0 and empty.get("messages") == [] and empty.get("deliveryId") is None:
-            status_doc = adapter._decode(receipts["status"])
-            run_doc = adapter._decode(receipts["run-show"])
-            adapter._check_receipt("status", status_doc)
-            adapter._check_receipt("run-show", run_doc)
-            _need(empty.get("runId") == run_id and empty.get("acknowledged") is None and
-                  empty.get("cancelled") is False and empty.get("connectionLost") is False and
-                  run_doc["result"]["run"]["id"] == run_id and
-                  check_doc.get("_meta") == status_doc.get("_meta") == run_doc.get("_meta") and
-                  status_doc["result"]["runtime"]["appVersion"] == VERSION,
-                  "unproven empty inbox checkpoint")
+        status_doc = get("status", ["status"])
+        run_doc = get("run-show", ["orchestration", "run-show", "--id", run_id])
+        adapter._check_receipt("status", status_doc, version=version)
+        adapter._check_receipt("run-show", run_doc, version=version)
+        runtime = status_doc["result"]["runtime"]
+        run = run_doc["result"]["run"]
+        _need(status_doc["result"]["target"] == {"kind": "local"} and runtime["appVersion"] == version and
+              runtime["state"] == "ready" and runtime["reachable"] is True and runtime["runtimeId"] and
+              status_doc["_meta"] == run_doc["_meta"] == {"runtimeId": runtime["runtimeId"]} and
+              run["id"] == run_id and run["legacy"] == 0 and
+              (terminal is None or run["coordinator_handle"] == terminal),
+              "unproven local Run authority before check")
+
+        recovered_check = None
+        if recover_request is None:
+            # Orca 1.4.271 marks the returned batch handled during this check.
+            check_doc = get("check", ["orchestration", "check", "--run", run_id])
+        else:
+            result["verification"] = "owned_local_retrieval_of_completed_check"
+            raw = capture("request-show", ["orchestration", "request-show", "--request", recover_request], version)
+            request_doc = adapter._decode(raw)
+            _need(isinstance(request_doc, dict) and request_doc.get("ok") is True and
+                  isinstance(request_doc.get("result"), dict) and request_doc.get("_meta") == status_doc["_meta"],
+                  "unavailable native check request in this runtime")
+            recovered_check = check_doc = _recover_check(request_doc, recover_request, run_id)
+        check = _check_delivery_receipt(check_doc, run_id, version=version, allow_empty=True)
+        _need(check_doc["_meta"] == status_doc["_meta"], "foreign runtime receipt")
+        if check["count"] == 0:
             result.update(status="CHECKPOINT", source_verified=True,
                           checkpoint="empty inbox; keep waiting", delivery_id=None)
             return result
-        check = _check_delivery_receipt(adapter._decode(receipts["check"]), run_id)
+        get("task-list", ["orchestration", "task-list", "--run", run_id])
+        get("explicit-workers", ["orchestration", "worker-list", "--run", run_id, "--limit", "100"])
         _need(check["count"] <= 64, "delivery message bound exceeded")
         # The payload and sender are native inputs; do not guess authority if an
         # exact Task/Dispatch join cannot be made.
@@ -438,7 +503,7 @@ def collect_delivery(run_id: str, capture_root: str, *, executable: str | None =
         tasks = {x["id"]: x for x in adapter._decode(receipts["task-list"])["result"]["tasks"]}
         shows, dispatches = [], []
         for index, message in enumerate(check["messages"]):
-            _check_message_shape(message)
+            _check_message_shape(message, version=version)
             payload = adapter._decode(message["payload"].encode()) if message.get("payload") else {}
             task_id, dispatch_id = payload.get("taskId"), payload.get("dispatchId")
             matches = [row for row in worker_rows if message["from_handle"] in
@@ -465,7 +530,7 @@ def collect_delivery(run_id: str, capture_root: str, *, executable: str | None =
             row = matches[0]
             get(f"final-worker-show-{index}", ["orchestration", "worker-show", "--dispatch", row["dispatchId"]])
             get(f"final-dispatch-show-{index}", ["orchestration", "dispatch-show", "--task", row["taskId"]])
-        projection = _normalize(VERSION, run_id, receipts)
+        projection = _normalize(version, run_id, receipts, recovered_check=recovered_check)
         result["projection"] = projection
         result["status"] = "REVIEW"
         result["source_verified"] = True
@@ -494,17 +559,18 @@ def read_dispatch_authority(run_id: str, task_id: str, dispatch_id: str, capture
         records: dict[str, bytes] = {}
 
         def get(name: str, args: list[str], kind: str) -> dict[str, Any]:
-            raw = _capture_owned(selected, args, directory, name, result["sources"], terminal=terminal)
+            raw = _capture_owned(selected, args, directory, name, result["sources"], terminal=terminal,
+                                 version=version)
             records[name] = raw
             doc = adapter._decode(raw)
             _need(isinstance(doc, dict) and doc.get("ok") is True and isinstance(doc.get("result"), dict),
                   "native authority command failed or unsupported; inspect retained process/stderr receipt")
-            adapter._check_receipt(kind, doc)
+            adapter._check_receipt(kind, doc, version=version)
             return doc
 
-        version_raw = _capture_owned(selected, ["--version"], directory, "version", result["sources"])
-        _need(version_raw.decode("utf-8").strip() == VERSION, "unsupported CLI version")
-        guide_raw = _capture_owned(selected, ["skills", "get", "orchestration", "--json"],
+        version = _capture_owned(selected, ["--version"], directory, "version", result["sources"]).decode("utf-8").strip()
+        _need(version in adapter.DELIVERY_VERSIONS, "unsupported CLI version")
+        guide_raw = _capture_owned(selected, ["skills", "get", "orchestration"],
                                     directory, "guide", result["sources"])
         _need(adapter._decode(guide_raw).get("name") == "orchestration", "version-matched orchestration guide unavailable")
         opening = {
@@ -520,7 +586,7 @@ def read_dispatch_authority(run_id: str, task_id: str, dispatch_id: str, capture
         worker_doc, dispatch_doc = opening["worker"], opening["dispatch"]
         runtime = status["result"]["runtime"]
         runtime_id = runtime.get("runtimeId")
-        _need(status["result"].get("target") == {"kind": "local"} and runtime.get("appVersion") == VERSION and
+        _need(status["result"].get("target") == {"kind": "local"} and runtime.get("appVersion") == version and
               runtime.get("state") == "ready" and runtime.get("reachable") is True and runtime_id,
               "local runtime unavailable or mismatched")
         _need(all(doc.get("_meta", {}).get("runtimeId") == runtime_id for doc in opening.values()),
@@ -555,7 +621,8 @@ def read_dispatch_authority(run_id: str, task_id: str, dispatch_id: str, capture
               native_dispatch["hostScope"] == {"kind": "local", "hostId": "local"} and
               adapter._decode(current["host_scope"].encode("utf-8")) == {"kind": "local", "hostId": "local"} and
               native_dispatch["retryOfDispatchId"] is None and native_dispatch["creatorDispatchId"] is None and
-              current["retry_of_dispatch_id"] is None and current["creator_dispatch_id"] is None,
+              current["retry_of_dispatch_id"] is None and current["creator_dispatch_id"] is None and
+              native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None,
               "current Dispatch authority mismatch or unsupported lineage")
         for name, args, kind in (
             ("status", ["status"], "status"),

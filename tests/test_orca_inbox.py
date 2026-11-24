@@ -213,6 +213,56 @@ class OrcaInboxTests(unittest.TestCase):
         self.assertTrue(all("--ack" not in argv and "reply" not in argv and "send" not in argv
                             for argv, _ in captured))
 
+    def test_memory_collection_checks_runtime_version_before_check(self):
+        adapter = importlib.import_module("orca_adapter")
+        receipts = {**self.records, "version": b"1.4.271\n", "guide": b'{"name":"orchestration"}'}
+
+        def capture(argv, directory, name, *, memory):
+            self.assertIsNone(directory)
+            raw = receipts[name]
+            memory[f"{name}.stdout"] = raw
+            return raw, {"ref": f"memory:{name}", "bytes": len(raw)}
+
+        memory = {}
+        with patch.object(adapter, "_capture", side_effect=capture) as native:
+            result = self.inbox.collect_delivery(self.run_id, None, executable=sys.executable,
+                                                  consume_authorized=True, memory=memory)
+        self.assertEqual(result["status"], "STOP")
+        self.assertEqual(result["issues"], ["unproven local Run authority before check"])
+        self.assertNotIn("check", [call.args[2] for call in native.call_args_list])
+        self.assertEqual(memory["status.stdout"], self.records["status"])
+
+    def test_recovery_of_unavailable_or_foreign_request_never_calls_check(self):
+        adapter = importlib.import_module("orca_adapter")
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        status = json.loads(self.records["status"])
+        status["result"]["runtime"]["appVersion"] = "1.4.271"
+        check = copy.deepcopy(self.check)
+        check["result"].update(runId="run_000000000000", deliveryAcknowledged=True,
+                               mutation={"requestId": request_id, "replayed": False})
+        request = {**check, "result": {"requestId": request_id, "method": "orchestration.check",
+                                      "state": "completed", "receipt": check["result"],
+                                      "createdAt": "2026-11-24", "updatedAt": "2026-11-24", "interpretation": ""}}
+        for native_request, issue in (
+            ({"ok": False}, "unavailable native check request in this runtime"),
+            (request, "foreign Run delivery"),
+        ):
+            with self.subTest(issue=issue):
+                receipts = {**self.records, "version": b"1.4.271\n", "guide": b'{"name":"orchestration"}',
+                            "status": json.dumps(status).encode(), "request-show": json.dumps(native_request).encode()}
+
+                def capture(argv, directory, name, *, memory):
+                    raw = receipts[name]
+                    memory[f"{name}.stdout"] = raw
+                    return raw, {"ref": f"memory:{name}", "bytes": len(raw)}
+
+                with patch.object(adapter, "_capture", side_effect=capture) as native:
+                    result = self.inbox.collect_delivery(self.run_id, None, executable=sys.executable,
+                                                          consume_authorized=True, memory={}, recover_request=request_id)
+                self.assertEqual(result["status"], "STOP")
+                self.assertEqual(result["issues"], [issue])
+                self.assertNotIn("check", [call.args[2] for call in native.call_args_list])
+
     def test_native_delivery_metadata_and_dispatch_addressed_question_survive(self):
         check = copy.deepcopy(self.check)
         check["result"]["mutation"] = {"requestId": "actual-request-id", "replayed": False}
@@ -278,6 +328,43 @@ class OrcaInboxTests(unittest.TestCase):
         self.assertEqual(view["items"][0]["ids"]["delivery"], "delivery_ff93cecca90e")
         self.assertTrue(view["items"][0]["controls"]["sealed"])
         self.assertLess(view["source"]["bytes"], sum(len(v) for v in records.values()))
+
+    def test_271_auto_acknowledged_delivery_preserves_native_controls(self):
+        records = dict(self.records)
+
+        def update(name, edit):
+            for key in (name, f"final-{name}"):
+                if key in records:
+                    doc = json.loads(records[key])
+                    edit(doc["result"])
+                    records[key] = json.dumps(doc).encode()
+
+        update("status", lambda r: r["runtime"].update(appVersion="1.4.271"))
+        update("run-show", lambda r: r.update(removedWork={"coverage": "partial", "tasks": 0}))
+        update("explicit-workers", lambda r: r["workers"][0]["resource"].update(autoReleaseAt=None))
+        update("check", lambda r: r.update(deliveryAcknowledged=True, next="More mail is available."))
+        follow_up = {"kind": "send", "dispatchId": self.dispatch_id, "active": False}
+        update("check", lambda r: r["messages"][1].update(follow_up=follow_up))
+        result = self.inbox.inspect_delivery("1.4.271", self.run_id, records)
+        self.assertEqual(result["status"], "REVIEW", result["issues"])
+        view, _ = self.inbox.compact_delivery(result, "fixture:simulated-271-delivery")
+        self.assertIs(view["items"][0]["controls"]["delivery"]["result"]["deliveryAcknowledged"], True)
+        self.assertEqual(view["items"][1]["controls"]["message"]["follow_up"], follow_up)
+        for field, value in (("deliveryAcknowledged", False), ("unrecognizedControl", True)):
+            with self.subTest(field=field):
+                rejected = json.loads(records["check"])
+                rejected["result"][field] = value
+                rejected_result = self.inbox.inspect_delivery("1.4.271", self.run_id,
+                                                              replace(records, "check", rejected))
+                self.assertEqual(rejected_result["status"], "STOP")
+        self.assertEqual(self.inbox.inspect_delivery("1.4.272", self.run_id, records)["status"], "STOP")
+        foreign = json.loads(records["check"])
+        foreign["result"]["messages"][1]["follow_up"]["dispatchId"] = "ctx_0123456789ab"
+        rejected = self.inbox.inspect_delivery("1.4.271", self.run_id, replace(records, "check", foreign))
+        self.assertEqual(rejected["issues"], ["message follow-up points to a different Dispatch"])
+        update("dispatch-show-0", lambda r: r["dispatch"].update(follow_up_of_dispatch_id="ctx_0123456789ab"))
+        result = self.inbox.inspect_delivery("1.4.271", self.run_id, records)
+        self.assertEqual(result["issues"], ["unretrieved follow-up Dispatch lineage"])
 
     def test_fixture_cli_projects_before_stdout_without_writing_sources(self):
         directory = FIXTURES.parent / "delivery-1.4.229"

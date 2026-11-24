@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -28,6 +29,7 @@ from decimal import Decimal
 from typing import Any
 
 VERSION = "1.4.229"
+DELIVERY_VERSIONS = frozenset({VERSION, "1.4.271"})
 SCHEMA = "luucycle.orca-adapter.v1"
 
 
@@ -124,6 +126,22 @@ _RESULTS["worker-show"]["observation"] = _shape("exactWorker status agentWait")
 _RESULTS["worker-show"]["terminal"][0]["exitCause"] = (_shape("kind"), None)
 _RESULTS["task-list"]["tasks"][0].update(assignee_handle=None, dispatch_id=None)
 
+# Orca 1.4.271 adds these fields to the full local authority receipts.
+_workers_271 = copy.deepcopy(_RESULTS["explicit-workers"])
+_workers_271["workers"][0].update(coordinatedFrom=None)
+_workers_271["workers"][0]["resource"].update(autoReleaseAt=None)
+_worker_271 = copy.deepcopy(_RESULTS["worker-show"])
+_worker_271.update(autoReleaseAt=None, coordinatedFrom=None)
+_worker_271["dispatch"].update(followUpOf=None)
+_worker_271["terminalResource"].update(autoReleaseAt=None)
+_dispatch_271 = copy.deepcopy(_RESULTS["dispatch-show"])
+_dispatch_271["dispatch"].update(creator_turn_source=None, follow_up_mail_at=None,
+                                follow_up_of_dispatch_id=None, for_message_id=None, origin_ref=None)
+_RESULTS_271 = {**_RESULTS, "explicit-workers": _workers_271, "worker-show": _worker_271,
+                "dispatch-show": _dispatch_271, "run-show": {**_RESULTS["run-show"],
+                    "removedWork": _shape("coverage recordedSince tasks dispatches workers terminals "
+                                          "activeWorkersAtRemoval lastRemovedAt")}}
+
 
 def _check_shape(value, shape):
     if isinstance(shape, tuple):
@@ -152,7 +170,7 @@ def _check_shape(value, shape):
                  "unsupported native scalar shape")
 
 
-def _check_receipt(name, doc):
+def _check_receipt(name, doc, *, version=VERSION):
     kind = ("worker-show" if name.startswith("worker-show-") else
             "dispatch-show" if name.startswith("dispatch-show-") else
             "explicit-workers" if name.startswith("workers-page-") else name)
@@ -161,7 +179,8 @@ def _check_receipt(name, doc):
     _require(not doc.get("error") and not doc.get("errors") and
              not doc["result"].get("error") and not doc["result"].get("errors") and
              not doc["result"].get("partialHostErrors"), "unresolved native error")
-    _check_shape(doc, _shape("id ok", result=_RESULTS[kind], _meta=_shape("runtimeId")))
+    results = _RESULTS_271 if version == "1.4.271" else _RESULTS
+    _check_shape(doc, _shape("id ok", result=results[kind], _meta=_shape("runtimeId")))
     _require((kind == "status" and doc.get("id") == "local-status") or
              (kind != "status" and isinstance(doc.get("id"), str) and
               re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", doc["id"])),
@@ -481,10 +500,14 @@ def _store(path, raw):
     return _ref(path)
 
 
-def _capture(argv, directory, name, *, timeout=30, max_bytes=8 * 1024 * 1024):
+def _capture(argv, directory, name, *, timeout=30, max_bytes=8 * 1024 * 1024, memory=None):
     """Retain bounded raw streams before parsing; never surface stderr text."""
-    paths = [directory / (name + suffix) for suffix in (".stdout", ".stderr")]
-    outputs = [os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") for p in paths]
+    names = [name + suffix for suffix in (".stdout", ".stderr")]
+    if memory is None:
+        paths = [directory / filename for filename in names]
+        outputs = [os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") for p in paths]
+    else:
+        outputs = [io.BytesIO(), io.BytesIO()]
     exceeded = threading.Event()
     failures = []
     process = None
@@ -510,7 +533,8 @@ def _capture(argv, directory, name, *, timeout=30, max_bytes=8 * 1024 * 1024):
                 failures.append(True)
             finally:
                 source.close()
-                target.close()
+                if memory is None:
+                    target.close()
         threads = [threading.Thread(target=drain, args=pair, daemon=True)
                    for pair in zip((process.stdout, process.stderr), outputs)]
         for thread in threads:
@@ -528,18 +552,31 @@ def _capture(argv, directory, name, *, timeout=30, max_bytes=8 * 1024 * 1024):
         _require(not exceeded.is_set() and not failures and all(not t.is_alive() for t in threads),
                  "read-only capture exceeded bound or is incomplete")
     finally:
+        if memory is not None:
+            memory.update((filename, output.getvalue()) for filename, output in zip(names, outputs))
         for output in outputs:
             if not output.closed:
                 output.close()
         complete = process is not None and process.returncode is not None and not timed_out and not exceeded.is_set() and not failures and all(not t.is_alive() for t in threads)
+        if memory is None:
+            stdout_ref, stderr_ref = map(_ref, paths)
+        else:
+            stdout_ref, stderr_ref = ({"ref": f"memory:{filename}", "bytes": len(memory[filename]),
+                                        "sha256": hashlib.sha256(memory[filename]).hexdigest()}
+                                       for filename in names)
         receipt = {"argv": list(argv), "exit_code": process.returncode if process is not None else None,
                    "complete": complete, "timed_out": timed_out, "truncated": exceeded.is_set(),
-                   "stdout": _ref(paths[0]), "stderr": _ref(paths[1]),
-                   "successful": bool(complete and process.returncode == 0 and paths[1].stat().st_size == 0)}
-        _store(directory / (name + ".process.json"), (json.dumps(receipt, sort_keys=True) + "\n").encode())
+                   "stdout": stdout_ref, "stderr": stderr_ref,
+                   "successful": bool(complete and process.returncode == 0 and stderr_ref["bytes"] == 0)}
+        process_name = name + ".process.json"
+        process_raw = (json.dumps(receipt, sort_keys=True) + "\n").encode()
+        if memory is None:
+            _store(directory / process_name, process_raw)
+        else:
+            memory[process_name] = process_raw
     _require(process.returncode == 0, "read-only command failed; inspect retained exit/stderr")
-    _require(paths[1].stat().st_size == 0, "read-only command emitted stderr; inspect retained source")
-    return paths[0].read_bytes(), _ref(paths[0])
+    _require(stderr_ref["bytes"] == 0, "read-only command emitted stderr; inspect retained source")
+    return (paths[0].read_bytes() if memory is None else memory[names[0]]), stdout_ref
 
 
 def collect(run_id: str, capture_root: str, *, executable: str | None = None,
