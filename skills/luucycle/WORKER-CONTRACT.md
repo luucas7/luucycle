@@ -35,6 +35,29 @@ writes are allowed and the exact report path is a listed target. The result is
 stable text for equal inputs. A prompt is not approval, launch proof, or
 evidence that the worker actually loaded the skill.
 
+Prefer the typed CLI subcommands over ad-hoc Python snippets:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B "<skill-root>/scripts/worker_contract.py" build-prompt \
+  --plan /absolute/path/approved-plan.json --out /absolute/path/worker-prompt.md
+PYTHONDONTWRITEBYTECODE=1 python3 -B "<skill-root>/scripts/worker_contract.py" bind-launch \
+  --plan /absolute/path/approved-plan.json --launch /absolute/path/launch.json \
+  --out /absolute/path/bound-plan.json
+PYTHONDONTWRITEBYTECODE=1 python3 -B "<skill-root>/scripts/worker_contract.py" validate-return \
+  --plan /absolute/path/bound-plan.json --message /absolute/path/orca-inbox-delivery.json
+```
+
+`validate-return` derives the expectation policy directly from `--plan` via
+`expectation_from_plan`. It treats source retrieval as complete (`RECEIVED_TERMINAL`,
+`EVIDENCE_REVIEW_NOT_ACCEPTED`, exit 0) only when `--message` is a healthy,
+source-verified `luucycle.orca-inbox.v1` envelope produced by
+`orca_inbox.py collect-delivery` (`status: REVIEW`, `source_verified: true`,
+complete projection). Raw `check` JSON, bare messages, common receipts, and
+offline fixtures (`source_verified: false`) remain inspectable and always return
+`RECEIVED_TERMINAL_EVIDENCE_INCOMPLETE` (exit 2). This CLI inspects
+caller-supplied JSON bytes offline; owned `orca_inbox.py` retrieval establishes
+local consistency, not binary authenticity or independent proof of worker loading.
+
 ## Return and evidence
 
 `validate_return(expectation, receipt, task_id=..., dispatch_id=...,

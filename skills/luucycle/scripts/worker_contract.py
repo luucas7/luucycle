@@ -6,6 +6,7 @@ and its authority check followed by a send is not an atomic runtime operation.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import argparse
@@ -76,7 +77,10 @@ def _skill_snapshot(skill: Any) -> dict[str, str]:
     digest = _nonempty_string(skill["sha256"], "skill sha256")
     _require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "skill sha256 must be lowercase hex")
     _require(path.is_file(), "routed skill source is unavailable")
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    try:
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        raise ContractError("routed skill source is unreadable") from None
     _require(actual == digest, "routed skill digest changed")
     return {"identity": identity, "path": str(path), "sha256": digest}
 
@@ -231,6 +235,119 @@ def bind_launch_ids(plan: dict[str, Any], launch: dict[str, Any]) -> dict[str, A
         "terminal_id": _nonempty_string(launch["terminal_id"], "terminal_id"),
     }
     return _plan_snapshot(bound)
+
+
+def expectation_from_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """Derive the exact task-evidence expectation policy from an approved plan."""
+    frozen = _plan_snapshot(plan, allow_native_ids=True)
+    expectation: dict[str, Any] = {
+        "routed_skill": copy.deepcopy(frozen["skill"]),
+        "permissions": dict(frozen["permissions"]),
+        "storage": frozen["evidence"]["storage"],
+    }
+    if frozen["evidence"]["report_path"] is not None:
+        expectation["report_path"] = frozen["evidence"]["report_path"]
+    return expectation
+
+
+def _inbox_source_complete(document: dict[str, Any]) -> bool:
+    """Return True only for a complete, source-verified luucycle.orca-inbox.v1 envelope."""
+    if document.get("schema") != "luucycle.orca-inbox.v1":
+        return False
+    if document.get("status") != "REVIEW" or document.get("source_verified") is not True:
+        return False
+    proj = document.get("projection")
+    if not isinstance(proj, dict):
+        return False
+    if proj.get("schema") == "luucycle.return.v1":
+        return proj.get("status") == "REVIEW" and proj.get("complete") is True and proj.get("errors") == []
+    return isinstance(proj.get("messages"), list) and proj.get("status", "REVIEW") == "REVIEW" and proj.get("complete", True) is True
+
+
+def _extract_worker_done_message(document: dict[str, Any], run_id: str, task_id: str, dispatch_id: str) -> dict[str, Any]:
+    """Locate one exact worker_done message from a healthy receipt, message, projection, or raw check JSON."""
+    if document.get("schema") == "luucycle.worker-receipt.v1":
+        return document
+    if document.get("type") == "worker_done":
+        if "run_id" in document:
+            _require(document["run_id"] == run_id, "foreign Run worker_done message")
+        return document
+    if isinstance(document.get("native_message"), dict):
+        native_msg = document["native_message"]
+        if "run_id" in native_msg:
+            _require(native_msg["run_id"] == run_id, "foreign Run worker_done message")
+        if isinstance(document.get("ids"), dict) and "run" in document["ids"]:
+            _require(document["ids"]["run"] == run_id, "foreign Run authority in projected message")
+        return document
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(document.get("projection"), dict):
+        if "status" in document:
+            _require(document["status"] == "REVIEW", "unhealthy or incomplete inbox projection")
+        proj = document["projection"]
+        if "status" in proj:
+            _require(proj["status"] == "REVIEW", "unhealthy or incomplete inbox projection")
+        if "complete" in proj:
+            _require(proj["complete"] is True, "incomplete inbox projection")
+        if "errors" in proj:
+            _require(proj["errors"] == [], "unresolved errors in inbox projection")
+        if isinstance(proj.get("messages"), list):
+            if "run_id" in proj:
+                _require(proj["run_id"] == run_id, "foreign Run inbox projection")
+            for entry in proj["messages"]:
+                if isinstance(entry, dict) and isinstance(entry.get("native_message"), dict) and entry["native_message"].get("type") == "worker_done":
+                    ids = entry.get("ids")
+                    _require(isinstance(ids, dict) and ids.get("run") == run_id, "missing or foreign Run authority in projected message")
+                    if "run_id" in entry["native_message"]:
+                        _require(entry["native_message"]["run_id"] == run_id, "foreign Run worker_done message")
+                    candidates.append(entry)
+        elif isinstance(proj.get("items"), list):
+            _require(proj.get("schema") == "luucycle.return.v1" and proj.get("complete") is True,
+                     "complete luucycle.return.v1 projection required")
+            for item in proj["items"]:
+                if not isinstance(item, dict) or not isinstance(item.get("controls"), dict):
+                    continue
+                msg = item["controls"].get("message")
+                if isinstance(msg, dict) and msg.get("type") == "worker_done":
+                    ids = item.get("ids")
+                    _require(isinstance(ids, dict) and ids.get("run") == run_id and
+                             isinstance(ids.get("task"), str) and isinstance(ids.get("dispatch"), str),
+                             "missing or foreign Run/Task/Dispatch authority in compact projection")
+                    if "run_id" in msg:
+                        _require(msg["run_id"] == run_id, "foreign Run worker_done message")
+                    candidates.append({"native_message": msg, "ids": ids})
+        else:
+            raise ContractError("unsupported inbox projection shape")
+    elif isinstance(document.get("result"), dict) and isinstance(document["result"].get("messages"), list):
+        result = document["result"]
+        _require(document.get("ok") is True and not document.get("error") and not document.get("errors") and
+                 not result.get("error") and not result.get("errors"),
+                 "native check envelope contains an error or ok is not true")
+        _require(result.get("runId") == run_id, "foreign Run in native check envelope")
+        _require(result.get("timedOut") is not True and result.get("cancelled") is not True and
+                 result.get("connectionLost") is not True,
+                 "incomplete or interrupted native check delivery")
+        for msg in result["messages"]:
+            if isinstance(msg, dict) and msg.get("type") == "worker_done":
+                if "run_id" in msg:
+                    _require(msg["run_id"] == run_id, "foreign Run worker_done message")
+                candidates.append(msg)
+    else:
+        return document
+
+    _require(bool(candidates), "no worker_done message found for expected task/dispatch")
+    matched: list[dict[str, Any]] = []
+    for candidate in candidates:
+        norm = normalize_worker_done_message(candidate)
+        if norm["task_id"] == task_id and norm["dispatch_id"] == dispatch_id:
+            matched.append(candidate)
+    if len(matched) == 1:
+        return matched[0]
+    if len(matched) > 1:
+        raise ContractError("ambiguous worker_done messages for task/dispatch")
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ContractError("no matching worker_done message found for expected task/dispatch")
 
 
 def validate_return(expectation: dict[str, Any], receipt: dict[str, Any], *,
@@ -467,9 +584,20 @@ def _read_json_object(path: str, label: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Offer snapshot diagnostics and an explicitly authorized native send path."""
+    """Offer CLI prompt building, launch binding, return validation, preflight, and controlled send."""
     parser = argparse.ArgumentParser(description="luucycle Dispatch contract and controlled messaging")
     sub = parser.add_subparsers(dest="command", required=True)
+    build = sub.add_parser("build-prompt", help="validate an approved plan and emit its deterministic worker prompt")
+    build.add_argument("--plan", required=True, help="approved dispatch plan JSON file")
+    build.add_argument("--out", help="optional output path for the generated prompt text")
+    bind = sub.add_parser("bind-launch", help="bind native Orca launch IDs onto an approved plan")
+    bind.add_argument("--plan", required=True, help="approved dispatch plan JSON file")
+    bind.add_argument("--launch", required=True, help="complete source-verified native launch identity JSON file")
+    bind.add_argument("--out", help="optional output path for the bound plan JSON")
+    validate = sub.add_parser("validate-return", help="validate a worker_done receipt against a bound plan")
+    validate.add_argument("--plan", required=True, help="bound approved dispatch plan JSON file")
+    validate.add_argument("--message", required=True,
+                          help="luucycle.orca-inbox.v1 delivery JSON (required for verified completeness), message, or check JSON file")
     preflight = sub.add_parser("preflight", help="check plan and fresh Orca authority before a separate send")
     preflight.add_argument("--plan", required=True, help="approved dispatch plan JSON file")
     preflight.add_argument("--authority", required=True, help="fresh complete authority JSON from supported Orca reads")
@@ -485,6 +613,52 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         plan = _read_json_object(args.plan, "plan")
+        if args.command == "build-prompt":
+            prompt = build_dispatch_prompt(plan)
+            if args.out:
+                out_path = Path(args.out)
+                out_path.write_text(prompt, encoding="utf-8")
+                print(json.dumps({"status": "OK", "out": str(out_path), "bytes": len(prompt.encode("utf-8"))},
+                                 ensure_ascii=False, sort_keys=True))
+            else:
+                sys.stdout.write(prompt)
+            return 0
+        if args.command == "bind-launch":
+            launch = _read_json_object(args.launch, "launch")
+            bound = bind_launch_ids(plan, launch)
+            encoded = json.dumps(bound, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            if args.out:
+                out_path = Path(args.out)
+                out_path.write_text(encoded, encoding="utf-8")
+                print(json.dumps({"status": "OK", "out": str(out_path), "target": bound["target"]},
+                                 ensure_ascii=False, sort_keys=True))
+            else:
+                sys.stdout.write(encoded)
+            return 0
+        if args.command == "validate-return":
+            bound = _plan_snapshot(plan)
+            expectation = expectation_from_plan(bound)
+            raw_message = _read_json_object(args.message, "message")
+            selected = _extract_worker_done_message(
+                raw_message, bound["target"]["run_id"], bound["target"]["task_id"], bound["target"]["dispatch_id"],
+            )
+            source_complete = _inbox_source_complete(raw_message)
+            if selected.get("schema") == "luucycle.worker-receipt.v1":
+                result = validate_return(
+                    expectation, selected,
+                    task_id=bound["target"]["task_id"],
+                    dispatch_id=bound["target"]["dispatch_id"],
+                    source_complete=source_complete,
+                )
+            else:
+                result = validate_native_worker_done(
+                    expectation, selected,
+                    expected_task_id=bound["target"]["task_id"],
+                    expected_dispatch_id=bound["target"]["dispatch_id"],
+                    source_complete=source_complete,
+                )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0 if result["status"] == "RECEIVED_TERMINAL" else 2
         if args.command == "send":
             result = send_orca_message(plan, args.message, executable=args.orca_executable,
                                        capture_root=args.capture_root,
@@ -497,9 +671,15 @@ def main(argv: list[str] | None = None) -> int:
                                             max_age_seconds=args.max_age_seconds)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0
-    except ContractError as exc:
-        print(json.dumps({"status": "STOP", "issues": [str(exc)], "sent": False},
-                         ensure_ascii=False, sort_keys=True))
+    except (ContractError, OSError) as exc:
+        issue = str(exc) if isinstance(exc, ContractError) else f"filesystem error: {exc}"
+        if args.command in {"preflight", "send"}:
+            payload: dict[str, Any] = {"status": "STOP", "issues": [issue], "sent": False}
+        elif args.command == "validate-return":
+            payload = {"status": "STOP", "worker_done": False, "acceptance": "INCOMPLETE", "issues": [issue]}
+        else:
+            payload = {"status": "STOP", "issues": [issue]}
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return 2
 
 

@@ -271,6 +271,7 @@ def _normalize(version: str, run_id: str, records: dict[str, bytes], *,
               "foreign host/runtime or terminal resource owner")
         _need(native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None,
               "unretrieved follow-up Dispatch lineage")
+        _need(current.get("chat_lineage") is None, "unretrieved chat Dispatch lineage")
         _need(message["from_handle"] in {current["assignee_handle"], f"dispatch:{dispatch_id}"},
               "message sender is not current Dispatch assignee")
         if "taskId" in payload:
@@ -622,7 +623,8 @@ def read_dispatch_authority(run_id: str, task_id: str, dispatch_id: str, capture
               adapter._decode(current["host_scope"].encode("utf-8")) == {"kind": "local", "hostId": "local"} and
               native_dispatch["retryOfDispatchId"] is None and native_dispatch["creatorDispatchId"] is None and
               current["retry_of_dispatch_id"] is None and current["creator_dispatch_id"] is None and
-              native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None,
+              native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None and
+              current.get("chat_lineage") is None,
               "current Dispatch authority mismatch or unsupported lineage")
         for name, args, kind in (
             ("status", ["status"], "status"),

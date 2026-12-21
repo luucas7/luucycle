@@ -366,6 +366,89 @@ class OrcaInboxTests(unittest.TestCase):
         result = self.inbox.inspect_delivery("1.4.271", self.run_id, records)
         self.assertEqual(result["issues"], ["unretrieved follow-up Dispatch lineage"])
 
+    def test_271_live_authority_fields_are_accepted_while_unknown_controls_stop(self):
+        records = dict(self.records)
+
+        def update(name, edit):
+            for key in (name, f"final-{name}"):
+                if key in records:
+                    doc = json.loads(records[key])
+                    edit(doc["result"])
+                    records[key] = json.dumps(doc).encode()
+
+        update("status", lambda r: r["runtime"].update(appVersion="1.4.271"))
+        update("run-show", lambda r: r.update(removedWork={"coverage": "partial", "tasks": 0}))
+        update("explicit-workers", lambda r: (
+            r["workers"][0]["resource"].update(autoReleaseAt="2026-12-21T14:29:33Z"),
+            r["workers"][0]["projection"].update(autoReleaseAt="2026-12-21T14:29:33Z"),
+            r["workers"][0]["projection"]["resource"].update(autoReleaseAt="2026-12-21T14:29:33Z"),
+        ))
+        update("worker-show-0", lambda r: (
+            r["projection"].update(autoReleaseAt="2026-12-21T14:29:33Z"),
+            r["projection"]["resource"].update(autoReleaseAt="2026-12-21T14:29:33Z"),
+            r["terminalResource"].update(autoReleaseAt="2026-12-21T14:29:33Z"),
+            r.update(terminal={"handle": r["dispatch"]["assigneeHandle"], "paneTitle": f"worker-{self.task_id}"}),
+        ))
+        update("dispatch-show-0", lambda r: r["dispatch"].update(
+            chat_lineage=None, progress_note="running unit tests", progress_updated_at="2026-12-21T14:29:30Z",
+        ))
+        update("check", lambda r: r.update(deliveryAcknowledged=True))
+        follow_up = {"kind": "send", "dispatchId": self.dispatch_id, "active": False}
+        update("check", lambda r: r["messages"][1].update(follow_up=follow_up))
+
+        result = self.inbox.inspect_delivery("1.4.271", self.run_id, records)
+        self.assertEqual(result["status"], "REVIEW", result["issues"])
+        # Non-null chat_lineage fails closed (unretrieved lineage).
+        chat_lineage_records = dict(records)
+        for key in ("dispatch-show-0", "final-dispatch-show-0"):
+            doc = json.loads(chat_lineage_records[key])
+            doc["result"]["dispatch"]["chat_lineage"] = "lineage_123"
+            chat_lineage_records[key] = json.dumps(doc).encode()
+        self.assertEqual(
+            self.inbox.inspect_delivery("1.4.271", self.run_id, chat_lineage_records)["issues"],
+            ["unretrieved chat Dispatch lineage"],
+        )
+        # Dict value on a new scalar field fails closed.
+        bad_scalar = json.loads(records["dispatch-show-0"])
+        bad_scalar["result"]["dispatch"]["progress_note"] = {"nested": True}
+        self.assertEqual(
+            self.inbox.inspect_delivery("1.4.271", self.run_id, replace(records, "dispatch-show-0", bad_scalar))["status"],
+            "STOP",
+        )
+        # Each 1.4.271-only field individually fails closed on valid 1.4.229 records (proving zero leak into _RESULTS).
+        for label, target_name, mutate in (
+            ("explicit-workers projection.autoReleaseAt", "explicit-workers",
+             lambda r: r["workers"][0]["projection"].update(autoReleaseAt="2026-12-21T14:29:33Z")),
+            ("worker-show projection.autoReleaseAt", "worker-show-0",
+             lambda r: r["projection"].update(autoReleaseAt="2026-12-21T14:29:33Z")),
+            ("worker-show terminal.paneTitle", "worker-show-0",
+             lambda r: r.update(terminal={"handle": r["dispatch"]["assigneeHandle"], "paneTitle": "worker"})),
+            ("dispatch-show chat_lineage", "dispatch-show-0",
+             lambda r: r["dispatch"].update(chat_lineage=None)),
+            ("dispatch-show progress_note", "dispatch-show-0",
+             lambda r: r["dispatch"].update(progress_note="x")),
+        ):
+            with self.subTest(field=label):
+                mutated = dict(self.records)
+                for key in (target_name, f"final-{target_name}"):
+                    doc = json.loads(mutated[key])
+                    mutate(doc["result"])
+                    mutated[key] = json.dumps(doc).encode()
+                self.assertEqual(self.inbox.inspect_delivery("1.4.229", self.run_id, mutated)["status"], "STOP")
+        # Arbitrary unknown controls in 1.4.271 still fail closed.
+        bad_dispatch = json.loads(records["dispatch-show-0"])
+        bad_dispatch["result"]["dispatch"]["unknown_control"] = "x"
+        self.assertEqual(
+            self.inbox.inspect_delivery("1.4.271", self.run_id, replace(records, "dispatch-show-0", bad_dispatch))["status"],
+            "STOP",
+        )
+        bad_terminal = json.loads(records["worker-show-0"])
+        bad_terminal["result"]["terminal"]["unknownTerminalControl"] = "x"
+        self.assertEqual(
+            self.inbox.inspect_delivery("1.4.271", self.run_id, replace(records, "worker-show-0", bad_terminal))["status"],
+            "STOP",
+        )
+
     def test_fixture_cli_projects_before_stdout_without_writing_sources(self):
         directory = FIXTURES.parent / "delivery-1.4.229"
         before = {p.name: p.read_bytes() for p in directory.iterdir()}

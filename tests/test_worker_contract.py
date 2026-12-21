@@ -281,6 +281,233 @@ class WorkerContractTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertFalse(json.loads(output.getvalue())["sent"])
 
+    def test_expectation_from_plan_and_cli_build_bind_validate(self):
+        unassigned = copy.deepcopy(self.plan)
+        unassigned["target"].update(task_id=None, dispatch_id=None, terminal_id=None)
+        plan_file = Path(self.tmp.name) / "plan.json"
+        bound_file = Path(self.tmp.name) / "bound.json"
+        launch_file = Path(self.tmp.name) / "launch.json"
+        prompt_file = Path(self.tmp.name) / "prompt.md"
+        check_file = Path(self.tmp.name) / "check.json"
+
+        plan_file.write_text(json.dumps(unassigned), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = worker_contract.main(["build-prompt", "--plan", str(plan_file), "--out", str(prompt_file)])
+        self.assertEqual(code, 0)
+        self.assertIn("luucycle.task-evidence.v1", prompt_file.read_text(encoding="utf-8"))
+
+        launch_file.write_text(
+            json.dumps({"complete": True, "source_verified": True, **self.plan["target"]}),
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = worker_contract.main([
+                "bind-launch", "--plan", str(plan_file), "--launch", str(launch_file), "--out", str(bound_file),
+            ])
+        self.assertEqual(code, 0)
+        bound = json.loads(bound_file.read_text(encoding="utf-8"))
+        self.assertEqual(bound["target"], self.plan["target"])
+
+        exp = worker_contract.expectation_from_plan(bound)
+        self.assertEqual(exp["routed_skill"], self.skill)
+        self.assertEqual(exp["permissions"], self.plan["permissions"])
+        self.assertEqual(exp["storage"], "existing_record")
+
+        native_msg = {
+            "id": "msg_0123456789ab",
+            "run_id": self.plan["target"]["run_id"],
+            "type": "worker_done",
+            "payload": json.dumps({
+                "taskId": self.plan["target"]["task_id"],
+                "dispatchId": self.plan["target"]["dispatch_id"],
+                "outcome": "succeeded",
+                "filesModified": [],
+                "task_evidence": self.evidence(),
+            }),
+        }
+        native_check = {
+            "ok": True,
+            "result": {"runId": self.plan["target"]["run_id"], "messages": [native_msg]},
+        }
+        check_file.write_text(json.dumps(native_check), encoding="utf-8")
+
+        # Raw check JSON (bypassing orca_inbox.py) cannot pass as source-complete (exit 2).
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = worker_contract.main(["validate-return", "--plan", str(bound_file), "--message", str(check_file)])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["status"], "RECEIVED_TERMINAL_EVIDENCE_INCOMPLETE")
+
+        # A healthy, source-verified luucycle.orca-inbox.v1 envelope passes evidence review (exit 0).
+        inbox_delivery = {
+            "schema": "luucycle.orca-inbox.v1",
+            "status": "REVIEW",
+            "source_verified": True,
+            "projection": {
+                "schema": "luucycle.return.v1",
+                "status": "REVIEW",
+                "complete": True,
+                "errors": [],
+                "items": [{
+                    "ids": {
+                        "run": self.plan["target"]["run_id"],
+                        "task": self.plan["target"]["task_id"],
+                        "dispatch": self.plan["target"]["dispatch_id"],
+                    },
+                    "controls": {"message": native_msg},
+                }],
+            },
+        }
+        check_file.write_text(json.dumps(inbox_delivery), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = worker_contract.main(["validate-return", "--plan", str(bound_file), "--message", str(check_file)])
+        self.assertEqual(code, 0)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(parsed["status"], "RECEIVED_TERMINAL")
+        self.assertEqual(parsed["acceptance"], "EVIDENCE_REVIEW_NOT_ACCEPTED")
+
+        # Manual --source-complete override flag is removed (rejected by argparse).
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            worker_contract.main([
+                "validate-return", "--plan", str(bound_file), "--message", str(check_file), "--source-complete",
+            ])
+        self.assertEqual(ctx.exception.code, 2)
+
+        # Unapproved plan fails closed on build-prompt (exit 2) without spurious "sent" key.
+        plan_file.write_text(json.dumps({**unassigned, "approval": False}), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = worker_contract.main(["build-prompt", "--plan", str(plan_file)])
+        self.assertEqual(code, 2)
+        err_payload = json.loads(out.getvalue())
+        self.assertEqual(err_payload["status"], "STOP")
+        self.assertNotIn("sent", err_payload)
+
+    def test_cli_validate_return_enforces_envelope_health_ids_and_error_handling(self):
+        bound_file = Path(self.tmp.name) / "bound.json"
+        msg_file = Path(self.tmp.name) / "msg.json"
+        bound_file.write_text(json.dumps(self.plan), encoding="utf-8")
+
+        # Artifact storage propagates report_path in expectation_from_plan.
+        report_path = str(Path(self.tmp.name) / "report.json")
+        art_plan = copy.deepcopy(self.plan)
+        art_plan["permissions"] = {"artifact_write": True, "report_write": True}
+        art_plan["targets"].append(report_path)
+        art_plan["evidence"].update(storage="artifact", report_path=report_path)
+        self.assertEqual(worker_contract.expectation_from_plan(art_plan)["report_path"], report_path)
+
+        valid_payload = json.dumps({
+            "taskId": self.plan["target"]["task_id"],
+            "dispatchId": self.plan["target"]["dispatch_id"],
+            "outcome": "succeeded",
+            "filesModified": [],
+            "task_evidence": self.evidence(),
+        })
+        native_msg = {
+            "id": "msg_0123456789ab",
+            "run_id": self.plan["target"]["run_id"],
+            "type": "worker_done",
+            "payload": valid_payload,
+        }
+
+        def run_validate(doc, *, plan_path=bound_file):
+            msg_file.write_text(json.dumps(doc), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = worker_contract.main(["validate-return", "--plan", str(plan_path), "--message", str(msg_file)])
+            return rc, json.loads(buf.getvalue())
+
+        # Common luucycle.worker-receipt.v1 and bare native messages stay EVIDENCE_INCOMPLETE (unproven source).
+        for unverified in (self.receipt(), native_msg):
+            rc, res = run_validate(unverified)
+            self.assertEqual(rc, 2)
+            self.assertEqual(res["status"], "RECEIVED_TERMINAL_EVIDENCE_INCOMPLETE")
+            self.assertEqual(res["acceptance"], "INCOMPLETE")
+
+        # Compact luucycle.orca-inbox.v1 projection.items[] passes only when source_verified=True and IDs agree.
+        compact_proj = {
+            "schema": "luucycle.orca-inbox.v1",
+            "status": "REVIEW",
+            "source_verified": True,
+            "projection": {
+                "schema": "luucycle.return.v1",
+                "status": "REVIEW",
+                "complete": True,
+                "errors": [],
+                "items": [{
+                    "ids": {
+                        "run": self.plan["target"]["run_id"],
+                        "task": self.plan["target"]["task_id"],
+                        "dispatch": self.plan["target"]["dispatch_id"],
+                    },
+                    "controls": {"message": native_msg},
+                }],
+            },
+        }
+        rc, res = run_validate(compact_proj)
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["status"], "RECEIVED_TERMINAL")
+
+        # Offline fixture inbox envelope (source_verified=False) cannot pass as source-complete.
+        offline_proj = copy.deepcopy(compact_proj)
+        offline_proj["source_verified"] = False
+        rc, res = run_validate(offline_proj)
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["status"], "RECEIVED_TERMINAL_EVIDENCE_INCOMPLETE")
+
+        foreign_ids_proj = copy.deepcopy(compact_proj)
+        foreign_ids_proj["projection"]["items"][0]["ids"]["task"] = "task_ffffffffffff"
+        rc, res = run_validate(foreign_ids_proj)
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["status"], "STOP")
+
+        unhealthy_proj = copy.deepcopy(compact_proj)
+        unhealthy_proj["status"] = "STOP"
+        rc, res = run_validate(unhealthy_proj)
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["status"], "STOP")
+        self.assertFalse(res["worker_done"])
+        self.assertEqual(res["acceptance"], "INCOMPLETE")
+        self.assertNotIn("sent", res)
+
+        # Raw check JSON rejects ok=False, foreign runId, timedOut=True, ambiguous duplicates, and malformed sibling.
+        for bad_check in (
+            {"ok": False, "error": "boom", "result": {"runId": self.plan["target"]["run_id"], "messages": [native_msg]}},
+            {"ok": True, "result": {"runId": "run_ffffffffffff", "messages": [native_msg]}},
+            {"ok": True, "result": {"runId": self.plan["target"]["run_id"], "timedOut": True, "messages": [native_msg]}},
+            {"ok": True, "result": {"runId": self.plan["target"]["run_id"], "messages": [native_msg, native_msg]}},
+            {"ok": True, "result": {"runId": self.plan["target"]["run_id"], "messages": [
+                native_msg, {"id": "msg_bad", "run_id": self.plan["target"]["run_id"], "type": "worker_done", "payload": "{bad"},
+            ]}},
+            {"ok": True, "result": {"runId": self.plan["target"]["run_id"], "messages": []}},
+        ):
+            rc, res = run_validate(bad_check)
+            self.assertEqual(rc, 2)
+            self.assertEqual(res["status"], "STOP")
+            self.assertEqual(res["acceptance"], "INCOMPLETE")
+
+        # Unbound plan fails closed on validate-return; invalid --out returns structured STOP (not OSError).
+        unbound_file = Path(self.tmp.name) / "unbound.json"
+        unbound = copy.deepcopy(self.plan)
+        unbound["target"]["task_id"] = None
+        unbound_file.write_text(json.dumps(unbound), encoding="utf-8")
+        rc, res = run_validate(native_msg, plan_path=unbound_file)
+        self.assertEqual(rc, 2)
+        self.assertEqual(res["status"], "STOP")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = worker_contract.main([
+                "build-prompt", "--plan", str(bound_file), "--out", str(Path(self.tmp.name) / "missing_dir" / "p.md"),
+            ])
+        self.assertEqual(rc, 2)
+        stop_out = json.loads(buf.getvalue())
+        self.assertEqual(stop_out["status"], "STOP")
+        self.assertNotIn("sent", stop_out)
+
 
 if __name__ == "__main__":
     unittest.main()

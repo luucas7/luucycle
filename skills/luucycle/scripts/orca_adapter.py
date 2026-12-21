@@ -130,13 +130,19 @@ _RESULTS["task-list"]["tasks"][0].update(assignee_handle=None, dispatch_id=None)
 _workers_271 = copy.deepcopy(_RESULTS["explicit-workers"])
 _workers_271["workers"][0].update(coordinatedFrom=None)
 _workers_271["workers"][0]["resource"].update(autoReleaseAt=None)
+_workers_271["workers"][0]["projection"].update(autoReleaseAt=None)
+_workers_271["workers"][0]["projection"]["resource"].update(autoReleaseAt=None)
 _worker_271 = copy.deepcopy(_RESULTS["worker-show"])
 _worker_271.update(autoReleaseAt=None, coordinatedFrom=None)
 _worker_271["dispatch"].update(followUpOf=None)
+_worker_271["projection"].update(autoReleaseAt=None)
+_worker_271["projection"]["resource"].update(autoReleaseAt=None)
 _worker_271["terminalResource"].update(autoReleaseAt=None)
+_worker_271["terminal"][0].update(paneTitle=None)
 _dispatch_271 = copy.deepcopy(_RESULTS["dispatch-show"])
-_dispatch_271["dispatch"].update(creator_turn_source=None, follow_up_mail_at=None,
-                                follow_up_of_dispatch_id=None, for_message_id=None, origin_ref=None)
+_dispatch_271["dispatch"].update(chat_lineage=None, creator_turn_source=None, follow_up_mail_at=None,
+                                follow_up_of_dispatch_id=None, for_message_id=None, origin_ref=None,
+                                progress_note=None, progress_updated_at=None)
 _RESULTS_271 = {**_RESULTS, "explicit-workers": _workers_271, "worker-show": _worker_271,
                 "dispatch-show": _dispatch_271, "run-show": {**_RESULTS["run-show"],
                     "removedWork": _shape("coverage recordedSince tasks dispatches workers terminals "

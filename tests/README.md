@@ -132,10 +132,16 @@ le consentement frais aux probes sont des instructions de branche, pas des
 contrôles exécutables. Ces tests ne valident ni une réévaluation agent réelle,
 ni les catalogues, prix ou quotas actuels des fournisseurs.
 
-`test_worker_contract.py` contrôle le constructeur de prompt, les preuves présentes
-dans le payload natif, les identités attribuées au lancement et le chemin d'envoi
-contrôlé. `test_orca_inbox.py` couvre les questions, les settlements avant libération,
-les preuves manquantes, les sources incohérentes et la projection avant stdout.
+`test_worker_contract.py` contrôle le constructeur de prompt, la dérivation
+d'attente depuis le plan (`expectation_from_plan`), les sous-commandes CLI
+(`build-prompt`, `bind-launch`, `validate-return`, `preflight`), les preuves
+présentes dans le payload natif, les identités attribuées au lancement et
+`send_orca_message` (chemin d'envoi contrôlé). `test_orca_inbox.py` couvre les
+questions, les settlements avant libération, les champs d'autorité Orca
+`1.4.271` (dont `projection.autoReleaseAt`, `terminal.paneTitle`,
+`chat_lineage`, `progress_note`, `progress_updated_at`), le refus d'un
+`chat_lineage` non nul, les preuves manquantes, les sources incohérentes et la
+projection avant stdout.
 Les specimens `fixtures/orca/delivery-1.4.229/` sont des réponses natives exactes
 du cycle ci-dessous avec empreintes et provenance; leur lecture hors ligne reste
 `source_verified: false` et n'appelle aucun modèle.
