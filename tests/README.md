@@ -134,9 +134,10 @@ ni les catalogues, prix ou quotas actuels des fournisseurs.
 
 `test_worker_contract.py` contrôle le constructeur de prompt, la dérivation
 d'attente depuis le plan (`expectation_from_plan`), les sous-commandes CLI
-(`build-prompt`, `bind-launch`, `validate-return`, `preflight`), les preuves
-présentes dans le payload natif, les identités attribuées au lancement et
-`send_orca_message` (chemin d'envoi contrôlé). `test_orca_inbox.py` couvre les
+(`build-prompt`, `bind-launch` avec `--launch` et `--native-launch`,
+`validate-return`, `preflight`), les preuves présentes dans le payload natif,
+les identités et modèles effectifs attribués au lancement et `send_orca_message`
+(chemin d'envoi contrôlé). `test_orca_inbox.py` couvre les
 questions, les settlements avant libération, les champs d'autorité Orca
 `1.4.271` (dont `projection.autoReleaseAt`, `terminal.paneTitle`,
 `chat_lineage`, `progress_note`, `progress_updated_at`), le refus d'un

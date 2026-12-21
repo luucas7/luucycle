@@ -35,17 +35,38 @@ writes are allowed and the exact report path is a listed target. The result is
 stable text for equal inputs. A prompt is not approval, launch proof, or
 evidence that the worker actually loaded the skill.
 
-Prefer the typed CLI subcommands over ad-hoc Python snippets:
+Prefer the typed CLI subcommands over ad-hoc Python snippets. Create the Orca
+Run first so `target.run_id` is non-null, write `approved-plan.json` using this
+exact schema (`task_id`, `dispatch_id`, and `terminal_id` stay `null` until
+`bind-launch`), then run:
+
+```json
+{
+  "approval": true,
+  "target": {"run_id": "run_0123456789ab", "task_id": null, "dispatch_id": null, "terminal_id": null},
+  "task": "Self-contained task brief.",
+  "skill": {"identity": "tdd", "path": "/absolute/SKILL.md", "sha256": "<64-lowercase-hex>"},
+  "permissions": {"artifact_write": false, "report_write": false},
+  "targets": ["/absolute/path/to/file.py"],
+  "model": {"agent_id": "agy:example-model", "cli": "Antigravity", "alias": "antigravity", "model": "example-model"},
+  "evidence": {"required": ["exact skill attestation", "unit test output"], "completion_criterion": "All tests pass.", "storage": "existing_record", "report_path": null}
+}
+```
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<skill-root>/scripts/worker_contract.py" build-prompt \
   --plan /absolute/path/approved-plan.json --out /absolute/path/worker-prompt.md
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<skill-root>/scripts/worker_contract.py" bind-launch \
-  --plan /absolute/path/approved-plan.json --launch /absolute/path/launch.json \
+  --plan /absolute/path/approved-plan.json --native-launch /absolute/path/worker-start.json \
   --out /absolute/path/bound-plan.json
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<skill-root>/scripts/worker_contract.py" validate-return \
   --plan /absolute/path/bound-plan.json --message /absolute/path/orca-inbox-delivery.json
 ```
+
+`bind-launch --native-launch` accepts the raw `orca orchestration worker-start
+--full --json` receipt directly and checks `state: ready`, runtime identity,
+exact terminal handle, and requested/effective agent and model parity against
+the approved plan (`--launch` remains available for normalized identity JSON).
 
 `validate-return` derives the expectation policy directly from `--plan` via
 `expectation_from_plan`. It treats source retrieval as complete (`RECEIVED_TERMINAL`,

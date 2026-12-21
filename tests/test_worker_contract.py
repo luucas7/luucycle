@@ -508,6 +508,105 @@ class WorkerContractTests(unittest.TestCase):
         self.assertEqual(stop_out["status"], "STOP")
         self.assertNotIn("sent", stop_out)
 
+    def test_cli_bind_launch_accepts_native_worker_start_and_checks_effective_model(self):
+        unassigned = copy.deepcopy(self.plan)
+        unassigned["target"].update(task_id=None, dispatch_id=None, terminal_id=None)
+        plan_file = Path(self.tmp.name) / "plan.json"
+        start_file = Path(self.tmp.name) / "worker-start.json"
+        bound_file = Path(self.tmp.name) / "bound.json"
+        plan_file.write_text(json.dumps(unassigned), encoding="utf-8")
+
+        native_start = {
+            "id": "28b35630-a619-444a-9405-9d90f595e703",
+            "ok": True,
+            "result": {
+                "state": "ready",
+                "runId": self.plan["target"]["run_id"],
+                "taskId": self.plan["target"]["task_id"],
+                "dispatchId": self.plan["target"]["dispatch_id"],
+                "launch": {
+                    "requested": {"agent": self.plan["model"]["alias"], "model": self.plan["model"]["model"], "effort": None},
+                    "effective": {"agent": self.plan["model"]["alias"], "model": self.plan["model"]["model"], "effort": None},
+                },
+                "effects": [
+                    {"kind": "worktree", "action": "reused", "id": "wt_1"},
+                    {"kind": "terminal", "role": "agent", "action": "created", "id": self.plan["target"]["terminal_id"]},
+                    {"kind": "dispatch_input", "role": "agent", "id": self.plan["target"]["terminal_id"], "state": "accepted"},
+                ],
+            },
+            "_meta": {"runtimeId": "runtime-1"},
+        }
+        start_file.write_text(json.dumps(native_start), encoding="utf-8")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = worker_contract.main([
+                "bind-launch", "--plan", str(plan_file), "--native-launch", str(start_file), "--out", str(bound_file),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(bound_file.read_text(encoding="utf-8"))["target"], self.plan["target"])
+
+        # Negative cases: ok=False, missing runtimeId, state!=ready, missing/null launch, requested/effective mismatch,
+        # missing/corrupt effects, dispatch_input without terminal, lastError/failedStage/turnStart/residualResources,
+        # nested run/dispatch/worker mismatch, foreign runId.
+        bad_cases = []
+        for mut in (
+            lambda d: d.update(ok=False),
+            lambda d: d.update(_meta={}),
+            lambda d: d["result"].update(state="failed"),
+            lambda d: d["result"].pop("launch"),
+            lambda d: d["result"].update(launch=None),
+            lambda d: d["result"]["launch"]["requested"].update(model="wrong-requested"),
+            lambda d: d["result"]["launch"]["effective"].update(model="wrong-default-model"),
+            lambda d: d["result"]["launch"]["effective"].update(agent="wrong-alias"),
+            lambda d: d["result"].update(effects=[]),
+            lambda d: d["result"].update(effects="corrupt", agentTerminalHandle=self.plan["target"]["terminal_id"]),
+            lambda d: d["result"].update(effects=[{"kind": "dispatch_input", "role": "agent", "id": self.plan["target"]["terminal_id"], "state": "accepted"}]),
+            lambda d: d["result"]["effects"][2].update(state="failed"),
+            lambda d: d["result"]["effects"][2].update(id="term_other"),
+            lambda d: d["result"].update(lastError="launch error"),
+            lambda d: d["result"].update(failedStage="dispatch_input"),
+            lambda d: d["result"].update(turnStart={"ok": False, "state": "failed"}),
+            lambda d: d["result"].update(residualResources=[{"kind": "terminal", "id": "term_leak"}]),
+            lambda d: d["result"].update(run={"id": "run_ffffffffffff"}),
+            lambda d: d["result"].update(dispatch={"id": "ctx_ffffffffffff"}),
+            lambda d: d["result"].update(worker={"state": "failed"}),
+            lambda d: d["result"].update(runId="run_ffffffffffff"),
+        ):
+            copy_doc = copy.deepcopy(native_start)
+            mut(copy_doc)
+            bad_cases.append(copy_doc)
+
+        for idx, bad in enumerate(bad_cases):
+            with self.subTest(case=idx):
+                start_file.write_text(json.dumps(bad), encoding="utf-8")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = worker_contract.main(["bind-launch", "--plan", str(plan_file), "--native-launch", str(start_file)])
+                self.assertEqual(rc, 2)
+                res = json.loads(buf.getvalue())
+                self.assertEqual(res["status"], "STOP")
+                self.assertNotIn("sent", res)
+
+        # Direct Python call enforces plan.target.run_id; empty --native-launch returns STOP (not TypeError);
+        # passing both --launch and --native-launch exits 2 via argparse.
+        foreign = copy.deepcopy(native_start)
+        foreign["result"]["runId"] = "run_ffffffffffff"
+        with self.assertRaisesRegex(worker_contract.ContractError, "different Run"):
+            worker_contract.launch_identity_from_worker_start(foreign, plan=unassigned)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = worker_contract.main(["bind-launch", "--plan", str(plan_file), "--native-launch", ""])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(buf.getvalue())["status"], "STOP")
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            worker_contract.main([
+                "bind-launch", "--plan", str(plan_file), "--launch", str(start_file), "--native-launch", str(start_file),
+            ])
+        self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

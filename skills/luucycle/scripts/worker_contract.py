@@ -237,6 +237,101 @@ def bind_launch_ids(plan: dict[str, Any], launch: dict[str, Any]) -> dict[str, A
     return _plan_snapshot(bound)
 
 
+def launch_identity_from_worker_start(native_doc: dict[str, Any], plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Extract and verify exact launch identity from a native `orca orchestration worker-start --full --json` receipt.
+
+    This inspects caller-supplied bytes offline; the caller remains responsible
+    for capturing the receipt directly from a trusted local Orca invocation.
+    """
+    _require(isinstance(native_doc, dict) and native_doc.get("ok") is True and isinstance(native_doc.get("result"), dict),
+             "native worker-start error or unsupported envelope")
+    _require(not native_doc.get("error") and not native_doc.get("errors"),
+             "native worker-start envelope contains an error")
+    meta = native_doc.get("_meta")
+    _require(isinstance(meta, dict) and isinstance(meta.get("runtimeId"), str) and bool(meta["runtimeId"].strip()),
+             "native worker-start runtime identity absent")
+    result = native_doc["result"]
+    _require(not result.get("error") and not result.get("errors") and
+             not result.get("lastError") and not result.get("failedStage"),
+             "native worker-start result contains an error or failed stage")
+    _require(result.get("state") == "ready", "native worker-start state must be ready")
+    _require(result.get("turnStart") in (None, "observed"), "native worker-start turnStart was not observed")
+    residual = result.get("residualResources")
+    _require(residual is None or residual == [], "native worker-start reported residual resources")
+
+    run_id = _check_id(result.get("runId"), "run_id")
+    task_id = _check_id(result.get("taskId"), "task_id")
+    dispatch_id = _check_id(result.get("dispatchId"), "dispatch_id")
+
+    authoritative_terminals: set[str] = set()
+    corroborating_terminals: set[str] = set()
+    handle = result.get("agentTerminalHandle")
+    if handle is not None:
+        authoritative_terminals.add(_nonempty_string(handle, "terminal_id"))
+    effects = result.get("effects")
+    if effects is not None:
+        _require(isinstance(effects, list) and all(isinstance(effect, dict) for effect in effects),
+                 "malformed native worker-start effects")
+        for effect in effects:
+            if effect.get("kind") == "terminal" and effect.get("role") == "agent":
+                authoritative_terminals.add(_nonempty_string(effect.get("id"), "terminal_id"))
+            elif effect.get("kind") == "dispatch_input" and effect.get("role") == "agent":
+                _require(effect.get("state") == "accepted", "native worker-start dispatch_input was not accepted")
+                corroborating_terminals.add(_nonempty_string(effect.get("id"), "terminal_id"))
+    _require(len(authoritative_terminals) == 1, "native worker-start terminal identity absent or ambiguous")
+    terminal_id = next(iter(authoritative_terminals))
+    _require(corroborating_terminals <= {terminal_id}, "native worker-start dispatch_input terminal mismatch")
+
+    nested_run = result.get("run")
+    if nested_run is not None:
+        _require(isinstance(nested_run, dict) and nested_run.get("id") == run_id,
+                 "native worker-start nested run identity mismatch")
+    nested_task = result.get("task")
+    if nested_task is not None:
+        _require(isinstance(nested_task, dict) and nested_task.get("id") == task_id and
+                 (nested_task.get("run_id", nested_task.get("runId", run_id)) == run_id),
+                 "native worker-start nested task identity mismatch")
+    nested_dispatch = result.get("dispatch")
+    if nested_dispatch is not None:
+        _require(isinstance(nested_dispatch, dict) and nested_dispatch.get("id") == dispatch_id and
+                 nested_dispatch.get("taskId", nested_dispatch.get("task_id", task_id)) == task_id and
+                 nested_dispatch.get("runId", nested_dispatch.get("run_id", run_id)) == run_id and
+                 nested_dispatch.get("assigneeHandle", nested_dispatch.get("assignee_handle", terminal_id)) == terminal_id,
+                 "native worker-start nested dispatch identity mismatch")
+    nested_worker = result.get("worker")
+    if nested_worker is not None:
+        _require(isinstance(nested_worker, dict) and
+                 nested_worker.get("state", "ready") == "ready" and
+                 nested_worker.get("dispatchId", dispatch_id) == dispatch_id and
+                 nested_worker.get("agentTerminalHandle", terminal_id) == terminal_id,
+                 "native worker-start nested worker identity or state mismatch")
+
+    if plan is not None:
+        frozen = _plan_snapshot(plan, allow_native_ids=True)
+        _require(run_id == frozen["target"]["run_id"], "native worker-start belongs to a different Run")
+        for key, actual in (("task_id", task_id), ("dispatch_id", dispatch_id), ("terminal_id", terminal_id)):
+            if frozen["target"][key] is not None:
+                _require(actual == frozen["target"][key], f"native worker-start {key} differs from approved target")
+        launch = result.get("launch")
+        _require(isinstance(launch, dict), "missing native worker-start launch settings; use --full --json")
+        for key in ("requested", "effective"):
+            settings = launch.get(key)
+            _require(isinstance(settings, dict), f"missing native worker-start {key} launch settings")
+            _require(settings.get("agent") == frozen["model"]["alias"],
+                     f"native worker-start {key} agent differs from approved plan")
+            _require(settings.get("model") == frozen["model"]["model"],
+                     f"native worker-start {key} model differs from approved plan")
+
+    return {
+        "complete": True,
+        "source_verified": True,
+        "run_id": run_id,
+        "task_id": task_id,
+        "dispatch_id": dispatch_id,
+        "terminal_id": terminal_id,
+    }
+
+
 def expectation_from_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Derive the exact task-evidence expectation policy from an approved plan."""
     frozen = _plan_snapshot(plan, allow_native_ids=True)
@@ -592,7 +687,9 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--out", help="optional output path for the generated prompt text")
     bind = sub.add_parser("bind-launch", help="bind native Orca launch IDs onto an approved plan")
     bind.add_argument("--plan", required=True, help="approved dispatch plan JSON file")
-    bind.add_argument("--launch", required=True, help="complete source-verified native launch identity JSON file")
+    bind_src = bind.add_mutually_exclusive_group(required=True)
+    bind_src.add_argument("--launch", help="complete source-verified normalized launch identity JSON file")
+    bind_src.add_argument("--native-launch", help="raw `orca orchestration worker-start --full --json` receipt file")
     bind.add_argument("--out", help="optional output path for the bound plan JSON")
     validate = sub.add_parser("validate-return", help="validate a worker_done receipt against a bound plan")
     validate.add_argument("--plan", required=True, help="bound approved dispatch plan JSON file")
@@ -624,7 +721,11 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(prompt)
             return 0
         if args.command == "bind-launch":
-            launch = _read_json_object(args.launch, "launch")
+            if args.native_launch is not None:
+                native_doc = _read_json_object(args.native_launch, "native launch")
+                launch = launch_identity_from_worker_start(native_doc, plan=plan)
+            else:
+                launch = _read_json_object(args.launch, "launch")
             bound = bind_launch_ids(plan, launch)
             encoded = json.dumps(bound, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
             if args.out:
