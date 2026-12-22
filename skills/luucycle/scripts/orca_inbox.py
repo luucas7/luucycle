@@ -35,8 +35,14 @@ def _need(condition: bool, issue: str) -> None:
         raise adapter.AdapterError(issue)
 
 
+def _no_prior_owners(resource: dict[str, Any]) -> bool:
+    prior = resource.get("priorOwnerDispatchIds")
+    return prior is None or (isinstance(prior, list) and not prior)
+
+
 def _check_delivery_receipt(doc: Any, run_id: str, *, version: str = VERSION,
                             allow_empty: bool = False) -> dict[str, Any]:
+    _need(version in adapter.DELIVERY_VERSIONS, "unsupported CLI version")
     _need(isinstance(doc, dict) and doc.get("ok") is True and isinstance(doc.get("result"), dict),
           "native check error or unsupported envelope")
     _need(not doc.get("error") and not doc.get("errors") and
@@ -50,7 +56,7 @@ def _check_delivery_receipt(doc: Any, run_id: str, *, version: str = VERSION,
     controls = {
         "runId", "deliveryId", "messages", "count", "acknowledged", "replayed",
         "timedOut", "cancelled", "connectionLost", "mutation"}
-    if version == "1.4.271":
+    if version in adapter.FULL_DELIVERY_VERSIONS:
         controls.update(("deliveryAcknowledged", "next"))
         _need("next" not in result or isinstance(result["next"], str), "unsupported native check next control")
         _need(result.get("deliveryAcknowledged") is (True if result.get("count", 0) else None),
@@ -77,7 +83,8 @@ def _check_delivery_receipt(doc: Any, run_id: str, *, version: str = VERSION,
     return result
 
 
-def _recover_check(doc: dict[str, Any], request_id: str, run_id: str) -> dict[str, Any]:
+def _recover_check(doc: dict[str, Any], request_id: str, run_id: str, *, version: str = "1.4.271") -> dict[str, Any]:
+    _need(version in adapter.FULL_DELIVERY_VERSIONS, "unsupported CLI version")
     request = doc["result"]
     _need(set(doc) == {"id", "ok", "result", "_meta"} and
           set(request) == {"requestId", "method", "state", "receipt", "createdAt", "updatedAt", "interpretation"} and
@@ -86,18 +93,19 @@ def _recover_check(doc: dict[str, Any], request_id: str, run_id: str) -> dict[st
     # The request envelope is retained as its own raw source. Normalize the
     # stored check result using the same checks as a synchronous response.
     check_doc = {**doc, "result": request["receipt"]}
-    check = _check_delivery_receipt(check_doc, run_id, version="1.4.271")
+    check = _check_delivery_receipt(check_doc, run_id, version=version)
     _need(check.get("mutation") == {"requestId": request_id, "replayed": False},
           "foreign stored check mutation receipt")
     return check_doc
 
 
 def _check_message_shape(message: Any, *, version: str = VERSION) -> None:
+    _need(version in adapter.DELIVERY_VERSIONS, "unsupported CLI version")
     # Orca's public message projection is snake_case. Optional source fields
     # are preserved; additional fields require a reviewed version update.
     allowed = {"id", "run_id", "from_handle", "to_handle", "subject", "body", "type",
                "priority", "thread_id", "payload", "created_at", "delivered_at", "delivery_contract"}
-    if version == "1.4.271":
+    if version in adapter.FULL_DELIVERY_VERSIONS:
         allowed.add("follow_up")
     _need(isinstance(message, dict) and message.keys() <= allowed, "unsupported native message controls")
     required = {"id", "run_id", "from_handle", "subject", "type"}
@@ -148,7 +156,7 @@ def _capture_owned(executable: Path, args: list[str], directory: Path | None, na
     argv = [str(executable), *args]
     if terminal and args[:2] == ["orchestration", "check"] and "--terminal" not in args:
         argv += ["--terminal", terminal]
-    if version == "1.4.271" and args[0] == "orchestration":
+    if version in adapter.FULL_DELIVERY_VERSIONS and args[0] == "orchestration":
         argv.append("--full")
     argv.append("--json") if args[-1:] != ["--version"] else None
     try:
@@ -272,6 +280,10 @@ def _normalize(version: str, run_id: str, records: dict[str, bytes], *,
         _need(native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None,
               "unretrieved follow-up Dispatch lineage")
         _need(current.get("chat_lineage") is None, "unretrieved chat Dispatch lineage")
+        _need(show.get("handedOnTo") is None, "unretrieved hand-on Dispatch lineage")
+        _need(_no_prior_owners(row["resource"]) and _no_prior_owners(show["terminalResource"]) and
+              _no_prior_owners(row["projection"]["resource"]) and _no_prior_owners(show["projection"]["resource"]),
+              "unretrieved prior terminal owner lineage")
         _need(message["from_handle"] in {current["assignee_handle"], f"dispatch:{dispatch_id}"},
               "message sender is not current Dispatch assignee")
         if "taskId" in payload:
@@ -459,7 +471,7 @@ def collect_delivery(run_id: str, capture_root: str | None, *, executable: str |
 
         version = capture("version", ["--version"]).decode("utf-8").strip()
         _need(version in adapter.DELIVERY_VERSIONS, "unsupported CLI version")
-        _need(recover_request is None or (version == "1.4.271" and
+        _need(recover_request is None or (version in adapter.FULL_DELIVERY_VERSIONS and
               re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", recover_request)),
               "unsupported exact check request recovery")
         guide_raw = capture("guide", ["skills", "get", "orchestration"])
@@ -479,7 +491,7 @@ def collect_delivery(run_id: str, capture_root: str | None, *, executable: str |
 
         recovered_check = None
         if recover_request is None:
-            # Orca 1.4.271 marks the returned batch handled during this check.
+            # Orca 1.4.271+ marks the returned batch handled during this check.
             check_doc = get("check", ["orchestration", "check", "--run", run_id])
         else:
             result["verification"] = "owned_local_retrieval_of_completed_check"
@@ -488,7 +500,7 @@ def collect_delivery(run_id: str, capture_root: str | None, *, executable: str |
             _need(isinstance(request_doc, dict) and request_doc.get("ok") is True and
                   isinstance(request_doc.get("result"), dict) and request_doc.get("_meta") == status_doc["_meta"],
                   "unavailable native check request in this runtime")
-            recovered_check = check_doc = _recover_check(request_doc, recover_request, run_id)
+            recovered_check = check_doc = _recover_check(request_doc, recover_request, run_id, version=version)
         check = _check_delivery_receipt(check_doc, run_id, version=version, allow_empty=True)
         _need(check_doc["_meta"] == status_doc["_meta"], "foreign runtime receipt")
         if check["count"] == 0:
@@ -624,7 +636,10 @@ def read_dispatch_authority(run_id: str, task_id: str, dispatch_id: str, capture
               native_dispatch["retryOfDispatchId"] is None and native_dispatch["creatorDispatchId"] is None and
               current["retry_of_dispatch_id"] is None and current["creator_dispatch_id"] is None and
               native_dispatch.get("followUpOf") is None and current.get("follow_up_of_dispatch_id") is None and
-              current.get("chat_lineage") is None,
+              current.get("chat_lineage") is None and worker_doc["result"].get("handedOnTo") is None and
+              _no_prior_owners(row["resource"]) and _no_prior_owners(worker_doc["result"]["terminalResource"]) and
+              _no_prior_owners(row["projection"]["resource"]) and
+              _no_prior_owners(worker_doc["result"]["projection"]["resource"]),
               "current Dispatch authority mismatch or unsupported lineage")
         for name, args, kind in (
             ("status", ["status"], "status"),
@@ -668,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
     live.add_argument("--capture-authorized", action="store_true")
     live.add_argument("--consume-authorized", action="store_true",
                       help="authorize creating/replaying one native Delivery for this exact Run")
+    live.add_argument("--recover-request",
+                      help="recover a completed check Delivery by exact requestId via request-show")
     authority = sub.add_parser("read-dispatch")
     authority.add_argument("--run", required=True)
     authority.add_argument("--task", required=True)
@@ -684,7 +701,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "collect-delivery":
         result = collect_delivery(args.run, args.capture_root, executable=args.orca_executable,
                                   terminal=args.terminal, capture_authorized=args.capture_authorized,
-                                  consume_authorized=args.consume_authorized)
+                                  consume_authorized=args.consume_authorized,
+                                  recover_request=args.recover_request)
     elif args.command == "read-dispatch":
         result = read_dispatch_authority(args.run, args.task, args.dispatch, args.capture_root,
                                          executable=args.orca_executable, terminal=args.terminal,

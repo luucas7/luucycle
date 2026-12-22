@@ -449,6 +449,346 @@ class OrcaInboxTests(unittest.TestCase):
             "STOP",
         )
 
+    def _build_318_records(self):
+        records = dict(self.records)
+
+        def update(name, edit):
+            for key in (name, f"final-{name}"):
+                if key in records:
+                    doc = json.loads(records[key])
+                    edit(doc["result"])
+                    records[key] = json.dumps(doc).encode()
+
+        update("status", lambda r: r["runtime"].update(appVersion="1.4.318"))
+        update("run-show", lambda r: r.update(removedWork={
+            "coverage": "complete", "recordedSince": "2026-11-18T03:41:10Z",
+            "tasks": 0, "dispatches": 0, "workers": 0, "terminals": 0,
+            "activeWorkersAtRemoval": 0, "lastRemovedAt": None,
+        }))
+        update("explicit-workers", lambda r: (
+            r["workers"][0].update(coordinatedFrom=None),
+            r["workers"][0]["resource"].update(autoReleaseAt=None, priorOwnerDispatchIds=[]),
+            r["workers"][0]["projection"].update(autoReleaseAt=None),
+            r["workers"][0]["projection"]["resource"].update(autoReleaseAt=None),
+        ))
+        for idx in (0, 1):
+            update(f"worker-show-{idx}", lambda r: (
+                r.update(autoReleaseAt=None, coordinatedFrom=None, handedOnTo=None),
+                r["dispatch"].update(followUpOf=None, progressNote="running tests",
+                                     progressUpdatedAt="2026-12-22T04:00:00Z"),
+                r["projection"].update(autoReleaseAt=None),
+                r["projection"]["resource"].update(autoReleaseAt=None),
+                r["terminalResource"].update(autoReleaseAt=None, priorOwnerDispatchIds=[]),
+                r.update(terminal={"handle": r["dispatch"]["assigneeHandle"], "paneTitle": f"worker-{self.task_id}"}),
+            ))
+            update(f"dispatch-show-{idx}", lambda r: r["dispatch"].update(
+                acts_for=None, brief_context=None, brief_fetched_at="2026-12-22T03:59:00Z",
+                chat_lineage=None, creator_answer_delivery_id=None, creator_turn_source=None,
+                follow_up_mail_at=None, follow_up_of_dispatch_id=None, for_message_id=None,
+                origin_ref=None, progress_note="running tests", progress_updated_at="2026-12-22T04:00:00Z",
+                starter_person=None,
+            ))
+        follow_up = {"kind": "send", "dispatchId": self.dispatch_id, "active": False}
+        update("check", lambda r: (
+            r.update(deliveryAcknowledged=True, next="More mail is available."),
+            r["messages"][1].update(follow_up=follow_up),
+        ))
+        return records
+
+    def test_318_live_authority_fields_are_accepted_while_lineage_and_unknown_controls_stop(self):
+        records = self._build_318_records()
+        result = self.inbox.inspect_delivery("1.4.318", self.run_id, records)
+        self.assertEqual(result["status"], "REVIEW", result["issues"])
+        view, _ = self.inbox.compact_delivery(result, "fixture:simulated-318-delivery")
+        self.assertIs(view["items"][0]["controls"]["delivery"]["result"]["deliveryAcknowledged"], True)
+        self.assertEqual(view["items"][0]["controls"]["worker"]["resource"]["priorOwnerDispatchIds"], [])
+        self.assertIsNone(view["items"][0]["controls"]["worker_show"]["handedOnTo"])
+
+        # Fail-closed lineage/custody controls in 1.4.318 (including second message & closing-fence drift).
+        for key_prefix in ("worker-show-0", "worker-show-1"):
+            with self.subTest(handedOnTo=key_prefix):
+                handed_on = dict(records)
+                for key in (key_prefix, f"final-{key_prefix}"):
+                    doc = json.loads(handed_on[key])
+                    doc["result"]["handedOnTo"] = "ctx_0123456789ab"
+                    handed_on[key] = json.dumps(doc).encode()
+                self.assertEqual(
+                    self.inbox.inspect_delivery("1.4.318", self.run_id, handed_on)["issues"],
+                    ["unretrieved hand-on Dispatch lineage"],
+                )
+
+        # Closing-fence drift on handedOnTo or priorOwnerDispatchIds fails closed.
+        for label, key, mutate in (
+            ("closing handedOnTo drift", "final-worker-show-0", lambda r: r.update(handedOnTo="ctx_0123456789ab")),
+            ("closing priorOwnerDispatchIds drift", "final-explicit-workers",
+             lambda r: r["workers"][0]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+        ):
+            with self.subTest(drift=label):
+                drifted = json.loads(records[key])
+                mutate(drifted["result"])
+                self.assertEqual(
+                    self.inbox.inspect_delivery("1.4.318", self.run_id, replace(records, key, drifted))["status"],
+                    "STOP",
+                )
+
+        # projection.resource must NOT accept priorOwnerDispatchIds (no _RESOURCE alias leak).
+        for label, target_name, mutate in (
+            ("explicit-workers projection.resource.priorOwnerDispatchIds", "explicit-workers",
+             lambda r: r["workers"][0]["projection"]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+            ("worker-show projection.resource.priorOwnerDispatchIds", "worker-show-0",
+             lambda r: r["projection"]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+        ):
+            with self.subTest(alias_guard=label):
+                mutated = dict(records)
+                for key in (target_name, f"final-{target_name}"):
+                    doc = json.loads(mutated[key])
+                    mutate(doc["result"])
+                    mutated[key] = json.dumps(doc).encode()
+                self.assertEqual(self.inbox.inspect_delivery("1.4.318", self.run_id, mutated)["status"], "STOP")
+
+        for label, target_name, mutate in (
+            ("explicit-workers priorOwnerDispatchIds list", "explicit-workers",
+             lambda r: r["workers"][0]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+            ("worker-show priorOwnerDispatchIds list", "worker-show-0",
+             lambda r: r["terminalResource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+            ("explicit-workers priorOwnerDispatchIds scalar", "explicit-workers",
+             lambda r: r["workers"][0]["resource"].update(priorOwnerDispatchIds="ctx_0123456789ab")),
+            ("worker-show priorOwnerDispatchIds bool", "worker-show-0",
+             lambda r: r["terminalResource"].update(priorOwnerDispatchIds=False)),
+        ):
+            with self.subTest(case=label):
+                mutated = dict(records)
+                for key in (target_name, f"final-{target_name}"):
+                    doc = json.loads(mutated[key])
+                    mutate(doc["result"])
+                    mutated[key] = json.dumps(doc).encode()
+                rejected = self.inbox.inspect_delivery("1.4.318", self.run_id, mutated)
+                self.assertEqual(rejected["status"], "STOP")
+                self.assertEqual(rejected["issues"], ["unretrieved prior terminal owner lineage"])
+
+        # Nested objects on new scalar fields and unknown controls fail closed on 1.4.318.
+        for label, target_name, mutate in (
+            ("nested progressNote", "worker-show-0", lambda r: r["dispatch"].update(progressNote={"nested": True})),
+            ("nested brief_context", "dispatch-show-0", lambda r: r["dispatch"].update(brief_context={"nested": True})),
+            ("unknown worker-show control", "worker-show-0", lambda r: r.update(unknown318=True)),
+            ("unknown dispatch-show control", "dispatch-show-0", lambda r: r["dispatch"].update(unknown_318="x")),
+            ("unknown check control", "check", lambda r: r.update(unknownCheck318=True)),
+        ):
+            with self.subTest(case=label):
+                bad = json.loads(records[target_name])
+                mutate(bad["result"])
+                self.assertEqual(
+                    self.inbox.inspect_delivery("1.4.318", self.run_id, replace(records, target_name, bad))["status"],
+                    "STOP",
+                )
+
+        # Unsupported future version fails closed (including direct helper calls).
+        self.assertEqual(self.inbox.inspect_delivery("1.4.319", self.run_id, records)["status"], "STOP")
+        adapter = importlib.import_module("orca_adapter")
+        with self.assertRaises(adapter.AdapterError):
+            self.inbox._check_delivery_receipt(json.loads(records["check"]), self.run_id, version="9.9.9")
+        with self.assertRaises(adapter.AdapterError):
+            self.inbox._check_message_shape(json.loads(records["check"])["result"]["messages"][0], version="9.9.9")
+        with self.assertRaises(adapter.AdapterError):
+            self.inbox._recover_check({}, "12345678-1234-1234-1234-123456789abc", self.run_id, version="1.4.229")
+
+        # Every 1.4.318-only field must fail closed on both 1.4.229 and 1.4.271 (zero schema leak).
+        base_271 = dict(self.records)
+        for key in ("status", "final-status"):
+            doc = json.loads(base_271[key])
+            doc["result"]["runtime"]["appVersion"] = "1.4.271"
+            base_271[key] = json.dumps(doc).encode()
+        for key in ("check",):
+            doc = json.loads(base_271[key])
+            doc["result"]["deliveryAcknowledged"] = True
+            base_271[key] = json.dumps(doc).encode()
+        self.assertEqual(self.inbox.inspect_delivery("1.4.271", self.run_id, base_271)["status"], "REVIEW")
+
+        new_318_fields = (
+            ("explicit-workers resource.priorOwnerDispatchIds", "explicit-workers",
+             lambda r: r["workers"][0]["resource"].update(priorOwnerDispatchIds=[])),
+            ("worker-show handedOnTo", "worker-show-0",
+             lambda r: r.update(handedOnTo=None)),
+            ("worker-show dispatch.progressNote", "worker-show-0",
+             lambda r: r["dispatch"].update(progressNote=None)),
+            ("worker-show dispatch.progressUpdatedAt", "worker-show-0",
+             lambda r: r["dispatch"].update(progressUpdatedAt=None)),
+            ("worker-show terminalResource.priorOwnerDispatchIds", "worker-show-0",
+             lambda r: r["terminalResource"].update(priorOwnerDispatchIds=[])),
+            ("dispatch-show acts_for", "dispatch-show-0",
+             lambda r: r["dispatch"].update(acts_for=None)),
+            ("dispatch-show brief_context", "dispatch-show-0",
+             lambda r: r["dispatch"].update(brief_context=None)),
+            ("dispatch-show brief_fetched_at", "dispatch-show-0",
+             lambda r: r["dispatch"].update(brief_fetched_at=None)),
+            ("dispatch-show creator_answer_delivery_id", "dispatch-show-0",
+             lambda r: r["dispatch"].update(creator_answer_delivery_id=None)),
+            ("dispatch-show starter_person", "dispatch-show-0",
+             lambda r: r["dispatch"].update(starter_person=None)),
+        )
+        for version, base_set in (("1.4.229", self.records), ("1.4.271", base_271)):
+            for label, target_name, mutate in new_318_fields:
+                with self.subTest(version=version, field=label):
+                    mutated = dict(base_set)
+                    for key in (target_name, f"final-{target_name}"):
+                        doc = json.loads(mutated[key])
+                        mutate(doc["result"])
+                        mutated[key] = json.dumps(doc).encode()
+                    self.assertEqual(self.inbox.inspect_delivery(version, self.run_id, mutated)["status"], "STOP")
+
+    def test_318_recover_request_cli_and_read_dispatch_authority(self):
+        import contextlib
+        import hashlib
+        import io
+        import tempfile
+
+        adapter = importlib.import_module("orca_adapter")
+        records = self._build_318_records()
+        request_id = "12345678-1234-1234-1234-123456789abc"
+        check_doc = json.loads(records["check"])
+        check_doc["result"]["mutation"] = {"requestId": request_id, "replayed": False}
+        request_doc = {
+            "id": check_doc["id"], "ok": True,
+            "result": {
+                "requestId": request_id, "method": "orchestration.check",
+                "state": "completed", "receipt": check_doc["result"],
+                "createdAt": "2026-12-22T04:00:00Z", "updatedAt": "2026-12-22T04:00:01Z",
+                "interpretation": "completed",
+            },
+            "_meta": check_doc["_meta"],
+        }
+        captured = []
+
+        def capture(argv, directory, name):
+            captured.append((list(argv), name))
+            mapping = {
+                "status": "status", "run-show": "run-show", "task-list": "task-list",
+                "explicit-workers": "explicit-workers",
+                "worker-show": "worker-show-0", "worker-show-0": "worker-show-0", "worker-show-1": "worker-show-1",
+                "dispatch-show": "dispatch-show-0", "dispatch-show-0": "dispatch-show-0", "dispatch-show-1": "dispatch-show-1",
+                "final-status": "status", "final-run": "run-show", "final-run-show": "run-show",
+                "final-tasks": "task-list", "final-task-list": "task-list",
+                "final-workers": "explicit-workers", "final-explicit-workers": "explicit-workers",
+                "final-worker": "worker-show-0", "final-worker-show-0": "worker-show-0", "final-worker-show-1": "worker-show-1",
+                "final-dispatch": "dispatch-show-0", "final-dispatch-show-0": "dispatch-show-0", "final-dispatch-show-1": "dispatch-show-1",
+            }
+            if name == "version":
+                raw = b"1.4.318\n"
+            elif name == "guide":
+                raw = b'{"name":"orchestration"}'
+            elif name == "request-show":
+                raw = json.dumps(request_doc).encode()
+            elif name == "check":
+                raw = records["check"]
+            else:
+                raw = records[mapping[name]]
+            return raw, {"ref": str(Path(directory) / name), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(adapter, "_capture", side_effect=capture):
+            # Synchronous collect_delivery on 1.4.318 (nominal and empty CHECKPOINT).
+            sync_res = self.inbox.collect_delivery(
+                self.run_id, directory, executable=sys.executable,
+                capture_authorized=True, consume_authorized=True,
+            )
+            self.assertEqual(sync_res["status"], "REVIEW", sync_res["issues"])
+            self.assertTrue(sync_res["source_verified"])
+
+            saved_check = records["check"]
+            empty_check = json.loads(saved_check)
+            empty_check["result"].update(deliveryId=None, messages=[], count=0, deliveryAcknowledged=None)
+            records["check"] = json.dumps(empty_check).encode()
+            try:
+                ckpt = self.inbox.collect_delivery(
+                    self.run_id, directory, executable=sys.executable,
+                    capture_authorized=True, consume_authorized=True,
+                )
+                self.assertEqual(ckpt["status"], "CHECKPOINT", ckpt["issues"])
+                self.assertTrue(ckpt["source_verified"])
+            finally:
+                records["check"] = saved_check
+
+            captured.clear()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = self.inbox.main([
+                    "collect-delivery", "--run", self.run_id, "--orca-executable", sys.executable,
+                    "--capture-root", directory, "--capture-authorized", "--consume-authorized",
+                    "--recover-request", request_id,
+                ])
+            self.assertEqual(rc, 0, buf.getvalue())
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["status"], "REVIEW")
+            self.assertTrue(out["source_verified"])
+            self.assertEqual(out["verification"], "owned_local_retrieval_of_completed_check")
+            # Every orchestration call on 1.4.318 must pass --full and recovery never calls check.
+            orch_cmds = [argv for argv, _ in captured if len(argv) > 1 and argv[1] == "orchestration"]
+            self.assertTrue(orch_cmds and all("--full" in argv for argv in orch_cmds))
+            self.assertNotIn("check", [name for _, name in captured])
+
+            # Negative --recover-request cases: empty, uppercase/malformed UUID, and 1.4.229 CLI.
+            for bad_req in ("", "12345678-1234-1234-1234-123456789ABC", "not-a-uuid"):
+                with self.subTest(bad_recover_request=bad_req):
+                    captured.clear()
+                    bad_out = self.inbox.collect_delivery(
+                        self.run_id, directory, executable=sys.executable,
+                        capture_authorized=True, consume_authorized=True, recover_request=bad_req,
+                    )
+                    self.assertEqual(bad_out["status"], "STOP")
+                    self.assertNotIn("check", [name for _, name in captured])
+
+            # read_dispatch_authority succeeds on clean 1.4.318 receipts.
+            row = json.loads(records["explicit-workers"])["result"]["workers"][0]
+            auth = self.inbox.read_dispatch_authority(
+                self.run_id, row["taskId"], row["dispatchId"], directory,
+                executable=sys.executable, capture_authorized=True,
+            )
+            self.assertEqual(auth["status"], "REVIEW", auth["issues"])
+            self.assertTrue(auth["source_verified"])
+
+            # read_dispatch_authority fails closed on handedOnTo and priorOwnerDispatchIds
+            # across resource, terminalResource, and projection.resource.
+            for label, key, mutate in (
+                ("handedOnTo", "worker-show-0", lambda r: r.update(handedOnTo="ctx_0123456789ab")),
+                ("explicit-workers resource.priorOwnerDispatchIds", "explicit-workers",
+                 lambda r: r["workers"][0]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+                ("worker-show terminalResource.priorOwnerDispatchIds", "worker-show-0",
+                 lambda r: r["terminalResource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+                ("explicit-workers projection.resource.priorOwnerDispatchIds", "explicit-workers",
+                 lambda r: r["workers"][0]["projection"]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+                ("worker-show projection.resource.priorOwnerDispatchIds", "worker-show-0",
+                 lambda r: r["projection"]["resource"].update(priorOwnerDispatchIds=["ctx_0123456789ab"])),
+            ):
+                with self.subTest(case=label):
+                    saved = records[key]
+                    bad = json.loads(saved)
+                    mutate(bad["result"])
+                    records[key] = json.dumps(bad).encode()
+                    try:
+                        bad_auth = self.inbox.read_dispatch_authority(
+                            self.run_id, row["taskId"], row["dispatchId"], directory,
+                            executable=sys.executable, capture_authorized=True,
+                        )
+                        self.assertEqual(bad_auth["status"], "STOP")
+                    finally:
+                        records[key] = saved
+
+        # --recover-request is rejected on 1.4.229 without calling check.
+        captured_229 = []
+
+        def capture_229(argv, directory, name):
+            captured_229.append((list(argv), name))
+            raw = b"1.4.229\n" if name == "version" else b"{}"
+            return raw, {"ref": str(Path(directory) / name), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(adapter, "_capture", side_effect=capture_229):
+            res_229 = self.inbox.collect_delivery(
+                self.run_id, directory, executable=sys.executable,
+                capture_authorized=True, consume_authorized=True, recover_request=request_id,
+            )
+            self.assertEqual(res_229["status"], "STOP")
+            self.assertEqual(res_229["issues"], ["unsupported exact check request recovery"])
+            self.assertNotIn("check", [name for _, name in captured_229])
+
     def test_fixture_cli_projects_before_stdout_without_writing_sources(self):
         directory = FIXTURES.parent / "delivery-1.4.229"
         before = {p.name: p.read_bytes() for p in directory.iterdir()}

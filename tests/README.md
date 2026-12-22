@@ -140,9 +140,13 @@ les identités et modèles effectifs attribués au lancement et `send_orca_messa
 (chemin d'envoi contrôlé). `test_orca_inbox.py` couvre les
 questions, les settlements avant libération, les champs d'autorité Orca
 `1.4.271` (dont `projection.autoReleaseAt`, `terminal.paneTitle`,
-`chat_lineage`, `progress_note`, `progress_updated_at`), le refus d'un
-`chat_lineage` non nul, les preuves manquantes, les sources incohérentes et la
-projection avant stdout.
+`chat_lineage`, `progress_note`, `progress_updated_at`) et `1.4.318` (dont
+`priorOwnerDispatchIds`, `handedOnTo`, `progressNote`, `progressUpdatedAt`,
+`acts_for`, `brief_context`, `brief_fetched_at`, `creator_answer_delivery_id`,
+`starter_person`, plus `--recover-request`), le refus d'un `chat_lineage`, d'un
+`handedOnTo` non nul ou d'un `priorOwnerDispatchIds` non vide, la non-fuite de
+schéma vers `1.4.229`/`1.4.271`, les preuves manquantes, les sources
+incohérentes et la projection avant stdout.
 Les specimens `fixtures/orca/delivery-1.4.229/` sont des réponses natives exactes
 du cycle ci-dessous avec empreintes et provenance; leur lecture hors ligne reste
 `source_verified: false` et n'appelle aucun modèle.

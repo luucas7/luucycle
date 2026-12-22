@@ -29,7 +29,8 @@ from decimal import Decimal
 from typing import Any
 
 VERSION = "1.4.229"
-DELIVERY_VERSIONS = frozenset({VERSION, "1.4.271"})
+FULL_DELIVERY_VERSIONS = frozenset({"1.4.271", "1.4.318"})
+DELIVERY_VERSIONS = frozenset({VERSION, *FULL_DELIVERY_VERSIONS})
 SCHEMA = "luucycle.orca-adapter.v1"
 
 
@@ -148,6 +149,24 @@ _RESULTS_271 = {**_RESULTS, "explicit-workers": _workers_271, "worker-show": _wo
                     "removedWork": _shape("coverage recordedSince tasks dispatches workers terminals "
                                           "activeWorkersAtRemoval lastRemovedAt")}}
 
+# Orca 1.4.318 adds prior-owner, hand-on, progress-mirror, and brief/actor fields.
+_workers_318 = copy.deepcopy(_RESULTS_271["explicit-workers"])
+_workers_318["workers"][0]["resource"] = {
+    **_workers_318["workers"][0]["resource"], "priorOwnerDispatchIds": None,
+}
+_worker_318 = copy.deepcopy(_RESULTS_271["worker-show"])
+_worker_318.update(handedOnTo=None)
+_worker_318["dispatch"].update(progressNote=None, progressUpdatedAt=None)
+_worker_318["terminalResource"] = {
+    **_worker_318["terminalResource"], "priorOwnerDispatchIds": None,
+}
+_dispatch_318 = copy.deepcopy(_RESULTS_271["dispatch-show"])
+_dispatch_318["dispatch"].update(acts_for=None, brief_context=None, brief_fetched_at=None,
+                                creator_answer_delivery_id=None, starter_person=None)
+_RESULTS_318 = {**_RESULTS_271, "explicit-workers": _workers_318, "worker-show": _worker_318,
+                "dispatch-show": _dispatch_318}
+_RESULTS_BY_VERSION = {VERSION: _RESULTS, "1.4.271": _RESULTS_271, "1.4.318": _RESULTS_318}
+
 
 def _check_shape(value, shape):
     if isinstance(shape, tuple):
@@ -185,7 +204,8 @@ def _check_receipt(name, doc, *, version=VERSION):
     _require(not doc.get("error") and not doc.get("errors") and
              not doc["result"].get("error") and not doc["result"].get("errors") and
              not doc["result"].get("partialHostErrors"), "unresolved native error")
-    results = _RESULTS_271 if version == "1.4.271" else _RESULTS
+    results = _RESULTS_BY_VERSION.get(version)
+    _require(results is not None, "unsupported CLI version")
     _check_shape(doc, _shape("id ok", result=results[kind], _meta=_shape("runtimeId")))
     _require((kind == "status" and doc.get("id") == "local-status") or
              (kind != "status" and isinstance(doc.get("id"), str) and
